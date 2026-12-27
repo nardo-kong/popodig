@@ -45,7 +45,12 @@ func _run() -> void:
 		return
 	var zones = colony.get_zone_system()
 	var home: Vector2i = scene.world_grid.metadata.start_cell
-	if not zones.paint_zone(ZoneScript.Type.STORAGE, [home + Vector2i(1, 0), home + Vector2i(2, 0)]).ok:
+	var selection: Array[Vector2i] = []
+	for x in [1, 2]:
+		var foot: Vector2i = scene.path_service.landing(home + Vector2i(x, 0))
+		selection.append_array([foot, foot + Vector2i.UP])
+	var plan: Dictionary = zones.preview_units(ZoneScript.Type.STORAGE, selection)
+	if plan.anchors.size() != 2 or not zones.confirm_units(ZoneScript.Type.STORAGE, selection, plan.anchors).ok:
 		_fail("Could not designate storage")
 		return
 	for tick: int in range(2400):
@@ -56,8 +61,8 @@ func _run() -> void:
 			var zone = zones.get_zone_at(pile.cell)
 			if zone != null and zone.zone_type == ZoneScript.Type.STORAGE:
 				housed += pile.count
-	if housed != before + 5:
-		_fail("New material was not autonomously hauled after one setup material was used")
+	if housed != before + 4:
+		_fail("New material was not autonomously hauled after two racks were furnished")
 		return
 	var document: Dictionary = JSON.parse_string(JSON.stringify(scene._build_save_document()))
 	if int(document.header.save_schema_version) != 3:
@@ -73,7 +78,7 @@ func _run() -> void:
 	var checksum_before: int = scene.world_grid.content_checksum()
 	var invalid: Dictionary = JSON.parse_string(JSON.stringify(scene._build_save_document()))
 	invalid.colony.items.piles[0].item_type = "UNKNOWN_RESOURCE"
-	if scene._apply_loaded_document(invalid).ok or scene.world_grid.content_checksum() != checksum_before or items.get_total_count("GENERAL_MATERIAL") != before + 5:
+	if scene._apply_loaded_document(invalid).ok or scene.world_grid.content_checksum() != checksum_before or items.get_total_count("GENERAL_MATERIAL") != before + 4:
 		_fail("Rejected full-scene load did not roll back live world/inventory")
 		return
 	var bad_water: Dictionary = JSON.parse_string(JSON.stringify(document))

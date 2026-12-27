@@ -37,6 +37,7 @@ var results: Array[Dictionary] = []
 
 func run() -> Array[Dictionary]:
 	_test_signal_reveal_reaction_adaptation_stable_state()
+	_test_worked_forage_unit()
 	return results
 
 
@@ -99,6 +100,58 @@ func _test_signal_reveal_reaction_adaptation_stable_state() -> void:
 	roots.fixed_tick(20.0)
 	_assert_equal(colony.get_item_system().get_total_count(ItemSystemScript.FOOD), 7, "Depleted Root cannot create infinite Food")
 	_assert_true(world.is_traversable(Vector2i(7, 3)), "Discovery changes the continuous world instead of resolving as a detached event")
+
+
+func _test_worked_forage_unit() -> void:
+	var context := _fixture()
+	var world = context.world
+	var colony = context.colony
+	var roots = colony.get_root_feature_system()
+	var zones = colony.get_zone_system()
+	var feature = context.feature
+	var foot := Vector2i(6, 3)
+	for x: int in range(2, 7):
+		world.set_excavated(Vector2i(x, 3), true)
+		world.set_excavated(Vector2i(x, 2), true)
+	_assert_equal(roots.harvest_root_at(foot), -1, "Hidden roots cannot be targeted")
+	_assert_true(roots.reveal_feature(feature.id, foot).ok, "Adjacent opening exposes a persistent edible root")
+	_assert_equal(roots.harvest_root_at(foot + Vector2i.LEFT), -1, "Foraging cannot reach past an intervening cell")
+	_assert_equal(roots.harvest_root_at(foot), feature.id, "Direct contact qualifies with two cells of clearance")
+	_assert_equal(roots.available_positions(feature.id), [foot], "Root highlight only includes reachable, directly touching positions")
+	var selection := [foot, foot + Vector2i.UP]
+	var plan: Dictionary = zones.preview_units(ZoneScript.Type.FOOD_FORAGE, selection, roots)
+	_assert_true(plan.anchors == [foot] and plan.cost == 0, "One contact face provides a free forage spot")
+	if plan.anchors.is_empty():
+		return
+	_assert_true(zones.confirm_units(ZoneScript.Type.FOOD_FORAGE, selection, plan.anchors, roots).ok, "Confirmation creates a pending forage unit")
+	_assert_true(roots.available_positions(feature.id).is_empty(), "Root preview excludes positions already planned")
+	var zone = zones.get_zone_at(foot)
+	_assert_true(zones.begin_setup(zone.zone_id).ok and zones.apply_setup_material(zone.zone_id, 0, 3.0).completed, "Three seconds of setup needs no material")
+	roots.fixed_tick(30.0)
+	_assert_equal(feature.metadata.food_reserve_units, 3, "No passive yield without a mouse at the new unit")
+	feature.metadata.forage_interval_seconds = 8.0
+	var mouse = colony.get_mice()[0]
+	for tick: int in range(50):
+		colony.fixed_tick(0.1)
+		if roots.worker_count(feature.id) == 1:
+			break
+	_assert_true(mouse.current_cell == foot and roots.worker_count(feature.id) == 1, "A mouse reaches the contact position before gathering")
+	for tick: int in range(78):
+		colony.fixed_tick(0.1)
+	_assert_equal(feature.metadata.food_reserve_units, 3, "Travel time does not count towards eight seconds of work")
+	colony.fixed_tick(0.1)
+	_assert_equal(feature.metadata.food_reserve_units, 2, "Eight seconds of actual work produce one physical food")
+	_assert_equal(colony.get_item_system().get_total_count(ItemSystemScript.FOOD), 5, "Initial release and harvest are conserved")
+	for tick: int in range(4):
+		colony.fixed_tick(0.1)
+	world.set_excavated(foot + Vector2i.DOWN, true)
+	colony.fixed_tick(0.1)
+	_assert_equal(roots.worker_count(feature.id, false), 0, "Lost floor interrupts and releases the harvesting mouse")
+	_assert_equal(roots.harvest_root_at(foot), -1, "A suspended position cannot collect")
+	for reserve: int in [8, 16, 32]:
+		feature.metadata.food_produced_total = 0
+		feature.metadata.food_reserve_units = reserve
+		_assert_equal(roots.worker_limit(feature), [8, 16, 32].find(reserve) + 1, "Root worker limit matches its total supply")
 
 
 func _fixture() -> Dictionary:

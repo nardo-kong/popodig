@@ -123,6 +123,11 @@ func _draw() -> void:
 			_draw_root_information(cell_coord, rect)
 			_draw_water_information(cell_coord, rect)
 			_draw_seal_information(cell_coord, rect)
+			if world_grid.has_platform(cell_coord):
+				var edge := Vector2(rect.position.x, rect.end.y - 3.0)
+				var supported: bool = world_grid.has_floor(cell_coord)
+				draw_rect(Rect2(edge, Vector2(cell_size, 3)), Color("754932") if supported else Color("933d36"))
+				draw_rect(Rect2(edge, Vector2(cell_size - 1, 1)), Color("efc58a") if supported else Color("ff8974"))
 			_draw_stability_information(cell_coord, rect)
 			if world_grid.is_protected(cell_coord):
 				draw_rect(rect.grow(-1.0), Color(0.68, 0.66, 0.61, 0.48), false, 1.0)

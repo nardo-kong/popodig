@@ -42,7 +42,7 @@ func _process(delta: float) -> void:
 	var previous_x := position.x
 	var state_name := String(mouse_agent.get_state_name())
 	# Fleeing breathes faster; resting breathes slower; working paces the tool.
-	var pace := 14.0 if state_name == "FLEEING" else 9.0 if state_name == "DIGGING" else 3.5 if state_name == "RESTING" else 6.0
+	var pace := 14.0 if state_name == "FLEEING" else 9.0 if state_name in ["DIGGING", "HARVESTING"] else 3.5 if state_name == "RESTING" else 6.0
 	_work_phase = fmod(_work_phase + delta * pace, TAU)
 	position = position.lerp(_target_position(), minf(1.0, delta * 14.0))
 	if absf(position.x - previous_x) > 0.25:
@@ -61,7 +61,7 @@ func _draw() -> void:
 	if mouse_agent == null:
 		return
 	var state_name := String(mouse_agent.get_state_name())
-	var working := state_name == "DIGGING"
+	var working := state_name in ["DIGGING", "HARVESTING"]
 	var resting := state_name == "RESTING"
 	var fleeing := state_name == "FLEEING"
 	var moving := state_name == "MOVING" or state_name == "HAULING"

@@ -38,6 +38,13 @@ func _draw() -> void:
 func _draw_pile(pile) -> void:
 	var center := (Vector2(pile.cell) + Vector2(0.5, 0.5)) * cell_size
 	var id := String(pile.item_type)
+	if id == "SOIL":
+		# A low, unobtrusive heap keeps the tunnel and discoveries readable.
+		var foot := center + Vector2(0, cell_size * 0.5 - 2)
+		draw_rect(Rect2(foot + Vector2(-5, -1), Vector2(10, 3)), Color("754731"))
+		draw_rect(Rect2(foot + Vector2(-3, -3), Vector2(6, 3)), Color("ab7147"))
+		draw_rect(Rect2(foot + Vector2(-2, -3), Vector2(3, 1)), Color("d39865"))
+		return
 	var icon := ResourceVisuals.texture(id)
 	if icon != null:
 		draw_texture_rect(icon, ResourceVisuals.fitted_rect(id, center, 18.0), false)

@@ -4,6 +4,7 @@ extends RefCounted
 signal designation_changed(cell: Vector2i, designated: bool)
 signal job_changed(job_id: int, state: int)
 signal cell_excavated(cell: Vector2i)
+signal soil_recovered(cell: Vector2i)
 
 const CellDataScript = preload("res://src/domain/world/cell_data.gd")
 const DigJobScript = preload("res://src/domain/jobs/dig_job.gd")
@@ -212,6 +213,12 @@ func advance_job(worker_id: String, job_id: int, work_amount: float) -> Dictiona
 	if job.completed_work + 0.00001 < job.required_work:
 		_world.set_dig_progress(job.cell, job.normalized_progress())
 		return _job_result(true, REASON_OK, job, false)
+	var yields_soil: bool = (
+		not _world.is_sealed(job.cell) and not _world.is_rubble(job.cell)
+		and _world.get_material(job.cell) in [
+			CellDataScript.TerrainMaterial.SOFT_SOIL, CellDataScript.TerrainMaterial.LOOSE_SOIL,
+		]
+	)
 	if not _world.complete_excavation_atomic(job.cell):
 		_remove_job(job.cell, true)
 		return _job_result(false, REASON_STALE_JOB)
@@ -221,6 +228,17 @@ func advance_job(worker_id: String, job_id: int, work_amount: float) -> Dictiona
 	_jobs_by_cell.erase(completed_cell)
 	_jobs_by_id.erase(job.job_id)
 	job_changed.emit(job.job_id, job.state)
+	# Removing the footing breaks a contiguous column of placed earth into
+	# recoverable clods. Natural roofs remain the stability system's job.
+	var above := completed_cell + Vector2i.UP
+	while _world.is_backfill(above):
+		_remove_job(above, true)
+		if not _world.set_excavated(above, true):
+			break
+		soil_recovered.emit(above)
+		above += Vector2i.UP
+	if yields_soil:
+		soil_recovered.emit(completed_cell)
 	cell_excavated.emit(completed_cell)
 	return _job_result(true, REASON_OK, job, true)
 

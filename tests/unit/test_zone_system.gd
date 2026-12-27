@@ -15,12 +15,51 @@ var results: Array[Dictionary] = []
 
 
 func run() -> Array[Dictionary]:
+	_test_unit_planning()
 	_test_paint_validation_and_grid_membership()
 	_test_deterministic_split_merge_and_reassignment()
 	_test_setup_and_dressing_contract()
 	_test_suitability_reacts_to_water()
 	_test_reference_preservation_and_storage_invalidation()
 	return results
+
+
+func _test_unit_planning() -> void:
+	var context := _context()
+	var world = context.world
+	var zones = context.zones
+	var selection: Array[Vector2i] = []
+	for x: int in range(2, 5):
+		for y: int in range(3, 6):
+			selection.append(Vector2i(x, y))
+	var sleep := ZoneScript.Type.SLEEPING
+	var plan: Dictionary = zones.preview_units(sleep, selection)
+	_assert_equal(plan.anchors, [Vector2i(2, 5), Vector2i(3, 5), Vector2i(4, 5)], "A 3x3 room has three floor positions")
+	_assert_true(plan.cost == 3 and plan.seconds == 18.0 and zones.get_zones().is_empty(), "Preview calculates unit costs and work without changing the world")
+	_assert_true(zones.preview_units(sleep, [Vector2i(2, 5)]).anchors.is_empty(), "One-cell selection cannot fit a nest")
+	_assert_true(zones.preview_units(ZoneScript.Type.FOOD_FORAGE, selection).anchors.is_empty(), "No forage positions without edible root contact")
+	var workshop: Dictionary = zones.preview_units(ZoneScript.Type.PRODUCTION, selection)
+	_assert_true(workshop.anchors.size() == 1 and workshop.cost == 3 and workshop.seconds == 12.0, "Each workshop needs two supported columns")
+	var chosen: Array = plan.anchors.slice(0, 2)
+	_assert_true(zones.confirm_units(sleep, selection, chosen).ok, "Confirmation can limit construction to two of three positions")
+	_assert_true(not zones.confirm_units(sleep, selection, chosen).ok, "A stale plan cannot charge overlapping units")
+	var expansion: Dictionary = zones.preview_units(sleep, selection)
+	_assert_true(expansion.cost == 1 and expansion.anchors.size() == 1, "Expansion quotes only unbuilt positions")
+	var first: Zone = zones.get_zone_at(chosen[0])
+	zones.begin_setup(first.zone_id)
+	zones.apply_setup_material(first.zone_id, 1, 2.0)
+	_assert_true(first.setup_state != ZoneScript.SetupState.SET_UP and first.setup_work_remaining == 4.0, "Delivery does not skip setup labour")
+	var saved: Dictionary = zones.to_save_data()
+	zones.apply_save_data(saved)
+	first = zones.get_zone_at(chosen[0])
+	_assert_true(first.is_unit and first.setup_work_remaining == 4.0 and first.setup_material_delivered == 1, "Unit identity, payment and work survive save/load")
+	zones.apply_setup_material(first.zone_id, 0, 4.0)
+	_assert_true(first.setup_state == ZoneScript.SetupState.SET_UP, "A single finished unit works before its neighbours")
+	zones.request_removal([chosen[1]])
+	_assert_true(zones.get_zones().size() == 1 and zones.get_zone_at(chosen[0]).setup_state == ZoneScript.SetupState.SET_UP, "Cancelling a neighbour preserves completed furnishings")
+	world.set_excavated(chosen[0] + Vector2i.DOWN, true, true)
+	zones.flush_world_changes()
+	_assert_true(not zones.get_zone_at(chosen[0]).valid, "Loss of floor suspends a furnished nest")
 
 
 func _test_paint_validation_and_grid_membership() -> void:

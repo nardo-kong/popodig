@@ -9,6 +9,7 @@ extends Control
 # the pause flag); Esc or Resume closes.
 
 signal resume_requested
+signal save_and_quit_requested
 signal quick_load_confirmed
 signal settings_changed(audio_accessibility: Dictionary)
 
@@ -26,6 +27,8 @@ var _volume_rows: Dictionary = {}
 var _particles_check: CheckBox
 var _shake_check: CheckBox
 var _resume_button: Button
+var _quit_button: Button
+var _quit_error: Label
 
 
 func _ready() -> void:
@@ -42,8 +45,16 @@ func open() -> void:
 	_sync_controls_from_store()
 	_confirm_box.visible = false
 	_load_button.visible = true
+	_quit_error.visible = false
 	visible = true
 	refresh_localization()
+
+
+func show_quit_failure() -> void:
+	_confirm_box.visible = false
+	_quit_error.visible = true
+	refresh_localization()
+	_quit_button.grab_focus()
 
 
 func close() -> void:
@@ -129,9 +140,22 @@ func _build_ui() -> void:
 	rows.add_child(_shake_check)
 	rows.add_child(HSeparator.new())
 
+	_quit_error = Label.new()
+	_quit_error.visible = false
+	_quit_error.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_quit_error.add_theme_color_override("font_color", Color("ffbd91"))
+	rows.add_child(_quit_error)
+	var actions := HBoxContainer.new()
+	actions.add_theme_constant_override("separation", 10)
+	rows.add_child(actions)
 	_resume_button = Button.new()
+	_resume_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_resume_button.pressed.connect(func() -> void: resume_requested.emit())
-	rows.add_child(_resume_button)
+	actions.add_child(_resume_button)
+	_quit_button = Button.new()
+	_quit_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_quit_button.pressed.connect(func() -> void: save_and_quit_requested.emit())
+	actions.add_child(_quit_button)
 
 
 func _sync_controls_from_store() -> void:
@@ -188,3 +212,5 @@ func refresh_localization() -> void:
 	_particles_check.text = Localization.text("settings.reduced_particles")
 	_shake_check.text = Localization.text("settings.reduced_shake")
 	_resume_button.text = Localization.text("settings.resume")
+	_quit_button.text = Localization.text("settings.retry_quit" if _quit_error.visible else "settings.save_quit")
+	_quit_error.text = Localization.text("settings.quit_failed")

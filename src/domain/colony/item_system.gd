@@ -8,6 +8,7 @@ const ItemPileScript = preload("res://src/domain/colony/item_pile.gd")
 const Resources = preload("res://src/domain/colony/resource_catalog.gd")
 
 const FOOD := "FOOD"
+const SOIL := "SOIL"
 const GENERAL_MATERIAL := "GENERAL_MATERIAL"
 
 var _world
@@ -158,7 +159,7 @@ func pickup(reservation_id: int, worker_id: String) -> Dictionary:
 		return _result(false, "RESERVATION_NOT_OWNED")
 	var pile_id := int(reservation.pile_id)
 	var pile: ItemPile = _piles.get(pile_id)
-	if pile == null or pile.count < int(reservation.count):
+	if pile == null or pile.cell != reservation.cell or pile.count < int(reservation.count):
 		release_reservation(reservation_id, worker_id)
 		return _result(false, "ITEM_CHANGED")
 	pile.count -= int(reservation.count)
@@ -400,3 +401,25 @@ func consume_reachable_bundle(costs: Dictionary, origin: Vector2i) -> Dictionary
 			_piles.erase(pile.pile_id)
 		pile_changed.emit(pile.pile_id)
 	return {"ok": true, "reason": "OK"}
+
+
+# A builder can sweep loose dirt one cell aside, never bury resources or
+# invalidate another worker's pickup or delivery reservation.
+func clear_for_backfill(cell: Vector2i) -> bool:
+	if get_reserved_dropoff_count(cell) > 0:
+		return false
+	var ids := get_pile_ids_at(cell)
+	if ids.is_empty():
+		return true
+	if ids.size() != 1:
+		return false
+	var pile: ItemPile = _piles[ids[0]]
+	if pile.item_type != SOIL or pile.reserved_count > 0:
+		return false
+	for neighbor: Vector2i in _world.get_cardinal_neighbors(cell):
+		if get_cell_capacity(neighbor) > 0 or not _world.is_traversable(neighbor):
+			continue
+		pile.cell = neighbor
+		pile_changed.emit(pile.pile_id)
+		return true
+	return false

@@ -3,6 +3,7 @@ extends RefCounted
 
 # GENERAL_MATERIAL remains the stable legacy ID for usable building material.
 const DEFINITIONS := {
+	"SOIL": {"en": "Soil", "zh": "泥土", "category": "earthworks"},
 	"FOOD": {"en": "Food", "zh": "食物", "category": "food"},
 	"GENERAL_MATERIAL": {"en": "Building material", "zh": "建材", "category": "building"},
 	"STONE": {"en": "Stone", "zh": "石材", "category": "raw"},

@@ -8,9 +8,10 @@ var _fog
 var _discoveries
 var _zones
 var _signals
+var _roots
 
 
-func configure(world, registry, items, fog, discoveries, zones, signals) -> void:
+func configure(world, registry, items, fog, discoveries, zones, signals, roots = null) -> void:
 	_world = world
 	_registry = registry
 	_items = items
@@ -18,6 +19,7 @@ func configure(world, registry, items, fog, discoveries, zones, signals) -> void
 	_discoveries = discoveries
 	_zones = zones
 	_signals = signals
+	_roots = roots
 
 
 func inspect(cell: Vector2i, locale: String = "zh") -> Dictionary:
@@ -41,6 +43,7 @@ func inspect(cell: Vector2i, locale: String = "zh") -> Dictionary:
 		result["items"] = rows
 		if rows.size() == 1:
 			var actions := {
+				"SOIL": ["按 8 從地面向上回填。每格消耗 1 份泥土。", "Press 8 to fill upwards from ground. Each tile uses 1 soil."],
 				"FOOD": ["不用逐隻餵食。按 3，在乾燥空地劃倉儲，鼠鼠會自動搬運。", "No individual feeding is needed. Press 3 to mark a dry open store; mice will gather the food."],
 				"GENERAL_MATERIAL": ["按 2／3／7 在空地劃區，鼠鼠會用建材自動佈置。", "Use 2 / 3 / 7 to mark a zone on open ground. Mice bring materials to set it up."],
 				"STONE": ["按 7 建工坊，選「石材 → 建材」。", "Make a workshop (7), then choose Stone → materials."],
@@ -56,9 +59,16 @@ func inspect(cell: Vector2i, locale: String = "zh") -> Dictionary:
 		var edible: bool = bool(feature.metadata.get("food_opportunity", reserve > 0))
 		if not edible:
 			return _entry("root", "樹根｜天然結構" if zh else "Tree roots · natural structure", "這片根系沒有可採集的食物。" if zh else "These roots do not offer gatherable food.", "可沿根系周圍探索，尋找其他食物來源。" if zh else "Explore around the roots for other food sources.", "ROOT")
-		var body := ("這是仍在生長的根系，與地上的食物堆不同。\n" if zh else "These are living roots, distinct from food lying on the floor.\n") + (("這片根系的食物已採完。" if zh else "This root cluster has no food left.") if reserve <= 0 else ("附近可採集食物；儲量有限。" if zh else "Food can be gathered nearby; the reserve is finite."))
-		var action := ("尋找其他根系，或把現有食物搬到家裡。" if zh else "Find another root cluster or bring existing food home.") if reserve <= 0 else ("按 4，在樹根旁已挖開、乾燥的空地劃覓食區。" if zh else "Press 4 and mark a dry, open forage zone beside these roots.")
-		return _entry("root", "樹根｜食物來源" if zh else "Tree roots · food source", body, action, "ROOT")
+		var limit := RootFeatureSystem.worker_limit(feature)
+		var total := reserve + int(feature.metadata.get("food_produced_total", 0))
+		var workers := 0 if _roots == null else int(_roots.worker_count(feature.id))
+		var size_word: String = (["小型", "中型", "大型"] if zh else ["Small", "Medium", "Large"])[limit - 1]
+		var title := ("%s食用樹根" if zh else "%s edible roots") % size_word
+		if reserve <= 0:
+			return _entry("root", title, "這片根系的食物已採完，仍可承托地面。" if zh else "Depleted roots still support the ground.", "可以改建覓食位，另找有食物的根系。" if zh else "Repurpose the forage spot and find fresh roots.", "ROOT")
+		var body := ("食物 %d／%d　採集鼠鼠 %d／%d" if zh else "Food %d/%d · Gathering %d/%d") % [reserve, total, workers, limit]
+		var action := "按 4，緊貼樹根劃 1×2 格乾燥空間，腳下要有承托。一個採集位即可。" if zh else "Press 4. Mark one dry 1×2 space touching roots, with a floor below. One spot is enough."
+		return _entry("root", title, body, action, "ROOT")
 	if feature != null and feature.type_id == "discovery" and not bool(feature.metadata.get("claimed", false)) and _discoveries.signal_band(cell) > 0:
 		var definition: Dictionary = DiscoverySystem.definition_for(str(feature.metadata.get("definition_id", "")))
 		var kind := str(definition.get("kind", ""))
@@ -76,7 +86,9 @@ func inspect(cell: Vector2i, locale: String = "zh") -> Dictionary:
 			var words: Array = names.get(zone.zone_type, ["已劃定區域", "Designated zone"])
 			var body := "鼠鼠會自動佈置和使用這片區域。" if zh else "Mice set up and use this zone automatically."
 			if zone.zone_type == Zone.Type.FOOD_FORAGE:
-				body = "要靠近已發現的樹根，才會產出食物。" if zh else "It needs exposed roots nearby to produce food."
+				body = "每隻鼠鼠採集 8 秒獲得 1 份食物，另需搬運時間。" if zh else "Each mouse gathers 1 food in 8 seconds, plus hauling time."
+				if zone.is_unit and _roots != null and _roots.harvest_root_at(zone.identity_anchor) < 0:
+					body = "此處已無法採集。請檢查根系儲量、承托和積水。" if zh else "Unavailable. Check the roots, floor and water."
 			return _entry("zone", str(words[0 if zh else 1]), body, "可用右鍵清除區域，重新安排位置。" if zh else "Use right-click to erase the zone and change the layout.")
 		return _entry("space", "已挖開的空間" if zh else "Open space", "這裡可以規劃生活與工作區。" if zh else "Plan living and working areas here.", "2 睡眠 · 3 倉儲 · 4 覓食 · 7 工坊" if zh else "2 Sleep · 3 Store · 4 Forage · 7 Workshop")
 	return _entry("ground", "土壁" if zh else "Underground wall", "還未挖開的地形。" if zh else "Ground that has not been excavated.", "選挖掘（1），由可到達的邊緣左鍵拖曳。" if zh else "Select Dig (1) and drag from a reachable edge.")

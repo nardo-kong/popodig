@@ -103,13 +103,14 @@ func enqueue_haul(
 
 
 func enqueue_zone_setup(source_pile_id: int, target_cell: Vector2i, count: int, zone_id: int):
-	if _item_system == null or count <= 0 or zone_id < 0:
+	if _item_system == null or count < 0 or zone_id < 0:
 		return null
-	var source_pile: ItemPile = _item_system.get_pile(source_pile_id)
-	if source_pile == null or source_pile.item_type != ItemSystemScript.GENERAL_MATERIAL:
-		return null
-	if _committed_source_count(source_pile_id) + count > source_pile.count:
-		return null
+	if count > 0:
+		var source_pile: ItemPile = _item_system.get_pile(source_pile_id)
+		if source_pile == null or source_pile.item_type != ItemSystemScript.GENERAL_MATERIAL:
+			return null
+		if _committed_source_count(source_pile_id) + count > source_pile.count:
+			return null
 	var job := ColonyJobScript.new()
 	job.job_id = _next_job_id
 	_next_job_id += 1
@@ -125,11 +126,24 @@ func enqueue_zone_setup(source_pile_id: int, target_cell: Vector2i, count: int, 
 	return job
 
 
+func enqueue_dismantle(work_cell: Vector2i, platform_cell: Vector2i):
+	var job := ColonyJobScript.new()
+	job.job_id = _next_job_id
+	_next_job_id += 1
+	job.job_type = ColonyJobScript.Type.SEAL
+	job.priority = _seal_priority
+	job.target_cell = work_cell
+	job.action_cell = platform_cell
+	_jobs[job.job_id] = job
+	job_changed.emit(job.job_id, job.state)
+	return job
+
+
 func enqueue_seal(source_pile_id: int, work_cell: Vector2i, seal_cell: Vector2i, count: int = 1):
 	if _item_system == null or count <= 0:
 		return null
 	var source_pile: ItemPile = _item_system.get_pile(source_pile_id)
-	if source_pile == null or source_pile.item_type != ItemSystemScript.GENERAL_MATERIAL:
+	if source_pile == null or source_pile.item_type not in [ItemSystemScript.GENERAL_MATERIAL, ItemSystemScript.SOIL]:
 		return null
 	if _committed_source_count(source_pile_id) + count > source_pile.count:
 		return null
@@ -141,7 +155,7 @@ func enqueue_seal(source_pile_id: int, work_cell: Vector2i, seal_cell: Vector2i,
 	job.source_pile_id = source_pile_id
 	job.target_cell = work_cell
 	job.action_cell = seal_cell
-	job.item_type = ItemSystemScript.GENERAL_MATERIAL
+	job.item_type = source_pile.item_type
 	job.item_count = count
 	_jobs[job.job_id] = job
 	job_changed.emit(job.job_id, job.state)
@@ -182,14 +196,15 @@ func claim_best(worker_id: String, worker_cell: Vector2i, needs: Dictionary = {}
 	for job: ColonyJob in _jobs.values():
 		if job.state != ColonyJobScript.State.PENDING:
 			continue
+		var work_only := job.item_count == 0 and job.source_pile_id < 0
 		var pile: ItemPile = _item_system.get_pile(job.source_pile_id)
-		if pile == null:
+		if not work_only and pile == null:
 			stale_job_ids.append(job.job_id)
 			continue
-		if pile.count < job.item_count:
+		if not work_only and pile.count < job.item_count:
 			stale_job_ids.append(job.job_id)
 			continue
-		if pile.available_count() < job.item_count:
+		if not work_only and pile.available_count() < job.item_count:
 			continue
 		var reinforces_hazard := job.job_type == ColonyJobScript.Type.REINFORCE
 		if not reinforces_hazard:
@@ -200,8 +215,9 @@ func claim_best(worker_id: String, worker_cell: Vector2i, needs: Dictionary = {}
 		var cooldown_key := _cooldown_key(worker_id, job.job_id)
 		if float(_cooldown_until.get(cooldown_key, 0.0)) > _time_seconds:
 			continue
-		var to_source: Array[Vector2i] = _path_service.find_path(worker_cell, pile.cell)
-		var to_target: Array[Vector2i] = _path_service.find_path(pile.cell, job.target_cell)
+		var source_cell := job.target_cell if work_only else pile.cell
+		var to_source: Array[Vector2i] = _path_service.find_path(worker_cell, source_cell)
+		var to_target: Array[Vector2i] = _path_service.find_path(source_cell, job.target_cell)
 		if to_source.is_empty() or to_target.is_empty():
 			mark_unreachable(worker_id, job.job_id)
 			continue
@@ -221,7 +237,9 @@ func claim_best(worker_id: String, worker_cell: Vector2i, needs: Dictionary = {}
 	)
 	for candidate: Dictionary in candidates:
 		var job: ColonyJob = candidate.job
-		var reservation: Dictionary = _item_system.reserve_from_pile(worker_id, job.source_pile_id, job.item_count)
+		var reservation := {"ok": true, "reservation_id": -1}
+		if job.item_count > 0:
+			reservation = _item_system.reserve_from_pile(worker_id, job.source_pile_id, job.item_count)
 		if not reservation.ok:
 			continue
 		job.state = ColonyJobScript.State.RESERVED

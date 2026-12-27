@@ -59,6 +59,8 @@ enum Tool {
 	SEAL,
 	REINFORCE,
 	PRODUCTION,
+	SOIL,
+	PLATFORM,
 }
 
 @onready var world_view: WorldView = %WorldView
@@ -116,15 +118,22 @@ var _logical_cell_size := 16
 var _simulation_step := 0.05
 var _simulation_accumulator := 0.0
 var _selected_cell := Vector2i(-1, -1)
+var _risk_cells: Array[Vector2i] = []
+var _build_cells: Array[Vector2i] = []
+var _build_overlay: Node2D
 var _paint_action := PaintAction.NONE
 var _current_tool := Tool.DIG
 var _last_painted_cell := Vector2i(-1, -1)
+var _zone_start := Vector2i(-1, -1)
+var _zone_selection: Array[Vector2i] = []
+var _zone_dialog: ConfirmationDialog
 var _last_feedback := "feedback.choose_frontier"
 var _hover_feedback := "feedback.choose_frontier"
 var _feedback_seconds_remaining := 0.0
 var _qa_inspector_cell := Vector2i(-1, -1)
 var _collection_view
 var _hover_info
+var _root_landmarks
 var _pointer_position := Vector2.ZERO
 var _has_pointer_event := false
 var _hover_view
@@ -239,12 +248,12 @@ func _ready() -> void:
 	_discovery_view.z_index = 28
 	world_view.add_child(_discovery_view)
 	_discovery_view.configure(world_grid, worldgen_result.feature_registry, fog, _logical_cell_size)
-	var root_landmarks := RootLandmarkViewScript.new()
-	root_landmarks.z_index = 28
-	world_view.add_child(root_landmarks)
-	root_landmarks.configure(worldgen_result.feature_registry, fog, _logical_cell_size)
+	_root_landmarks = RootLandmarkViewScript.new()
+	_root_landmarks.z_index = 28
+	world_view.add_child(_root_landmarks)
+	_root_landmarks.configure(worldgen_result.feature_registry, fog, _logical_cell_size, root_feature_system)
 	_hover_info = WorldHoverInfoScript.new()
-	_hover_info.configure(world_grid, worldgen_result.feature_registry, colony_simulation.get_item_system(), fog, _discovery_view, colony_simulation.get_zone_system(), signal_system)
+	_hover_info.configure(world_grid, worldgen_result.feature_registry, colony_simulation.get_item_system(), fog, _discovery_view, colony_simulation.get_zone_system(), signal_system, root_feature_system)
 	if colony_simulation.get_discovery_system() != null:
 		colony_simulation.get_discovery_system().discovered.connect(_on_discovery)
 	world_grid.chunk_dirtied.connect(func(_coord: Vector2i, _flags: int) -> void:
@@ -980,6 +989,12 @@ func _handle_tool_shortcut(event: InputEvent) -> bool:
 		KEY_5:
 			_set_tool(Tool.SEAL)
 			return true
+		KEY_8:
+			_set_tool(Tool.SOIL)
+			return true
+		KEY_9:
+			_set_tool(Tool.PLATFORM)
+			return true
 		KEY_7:
 			_set_tool(Tool.PRODUCTION)
 			return true
@@ -990,7 +1005,7 @@ func _handle_tool_shortcut(event: InputEvent) -> bool:
 
 
 func _set_tool(tool: int) -> void:
-	_current_tool = clampi(tool, Tool.DIG, Tool.PRODUCTION)
+	_current_tool = clampi(tool, Tool.DIG, Tool.PLATFORM)
 	_end_paint()
 	if _audio_director != null:
 		_audio_director.play_tool_select()
@@ -1033,6 +1048,13 @@ func _handle_dig_input(event: InputEvent) -> bool:
 				_begin_paint(PaintAction.DESIGNATE, _viewport_position_to_cell(mouse_event.position))
 				return true
 			if _paint_action == PaintAction.DESIGNATE:
+				if not _build_cells.is_empty():
+					_confirm_earth(_build_cells.duplicate())
+					_build_cells.clear()
+				elif not _risk_cells.is_empty():
+					_confirm_removal(_risk_cells.duplicate(), false)
+				elif _is_zone_tool() and not _zone_selection.is_empty():
+					_open_zone_plan(_zone_selection.duplicate())
 				_end_paint()
 				return true
 			return false
@@ -1050,11 +1072,19 @@ func _handle_dig_input(event: InputEvent) -> bool:
 
 func _begin_paint(action: int, cell_coord: Vector2i) -> void:
 	_paint_action = action
+	_zone_start = cell_coord
 	_last_painted_cell = Vector2i(-1, -1)
 	_paint_to(cell_coord)
 
 
 func _end_paint() -> void:
+	_risk_cells.clear()
+	_zone_selection.clear()
+	if is_instance_valid(zone_overlay_view) and not is_instance_valid(_zone_dialog):
+		zone_overlay_view.set_unit_preview([], [], 1)
+	if not _build_cells.is_empty():
+		_build_cells.clear()
+		_clear_build_overlay()
 	if _telemetry != null:
 		if _stroke_dig_cells > 0:
 			_telemetry.record_dig_stroke(_stroke_dig_cells)
@@ -1073,6 +1103,18 @@ func _paint_to(cell_coord: Vector2i) -> void:
 	if not world_grid.is_in_bounds(cell_coord) or cell_coord == _last_painted_cell:
 		return
 	var cells: Array[Vector2i] = []
+	if _is_zone_tool() and _paint_action == PaintAction.DESIGNATE:
+		_last_painted_cell = cell_coord
+		if not world_grid.is_in_bounds(_zone_start):
+			return
+		_zone_selection.clear()
+		for y: int in range(mini(_zone_start.y, cell_coord.y), maxi(_zone_start.y, cell_coord.y) + 1):
+			for x: int in range(mini(_zone_start.x, cell_coord.x), maxi(_zone_start.x, cell_coord.x) + 1):
+				_zone_selection.append(Vector2i(x, y))
+		var preview: Dictionary = colony_simulation.get_zone_system().preview_units(
+			_current_zone_type(), _zone_selection, colony_simulation.get_root_feature_system())
+		zone_overlay_view.set_unit_preview(preview.anchors, preview.rejected, preview.width)
+		return
 	if _last_painted_cell.x < 0:
 		cells.append(cell_coord)
 	else:
@@ -1082,10 +1124,19 @@ func _paint_to(cell_coord: Vector2i) -> void:
 		return
 	var result: Dictionary
 	var stability = colony_simulation.get_stability_system()
-	if _current_tool == Tool.SEAL:
+	if _current_tool in [Tool.SOIL, Tool.PLATFORM] and _paint_action == PaintAction.DESIGNATE:
+		for cell: Vector2i in cells:
+			if not _build_cells.has(cell):
+				_build_cells.append(cell)
+		_show_build_overlay(_build_cells)
+		return
+	if _current_tool in [Tool.SEAL, Tool.SOIL, Tool.PLATFORM]:
 		var changed: Array[Vector2i] = []
 		var rejected: Array[Dictionary] = []
 		for cell: Vector2i in cells:
+			if _current_tool == Tool.PLATFORM and world_grid.has_platform(cell) and not seal_system.has_request(cell):
+				_confirm_removal([cell], true)
+				return
 			var seal_result: Dictionary = seal_system.cancel_request(cell) if _paint_action == PaintAction.CANCEL else seal_system.request_seal(cell)
 			if bool(seal_result.ok):
 				changed.append(cell)
@@ -1116,14 +1167,16 @@ func _paint_to(cell_coord: Vector2i) -> void:
 			"changed_cells": changed,
 			"rejected": rejected,
 		}
-	elif _current_tool != Tool.DIG:
-		if _paint_action == PaintAction.CANCEL:
-			result = EraseZoneCommandScript.new(colony_simulation.get_zone_system(), cells).execute()
-		else:
-			result = PaintZoneCommandScript.new(colony_simulation.get_zone_system(), _current_zone_type(), cells).execute()
+	elif _is_zone_tool():
+		result = colony_simulation.get_zone_system().request_removal(cells)
 	elif _paint_action == PaintAction.CANCEL:
 		result = CancelDigCommandScript.new(dig_system, cells).execute()
 	else:
+		if not _risk_cells.is_empty() or colony_simulation.removal_impact(cells).danger:
+			for cell: Vector2i in cells:
+				if not _risk_cells.has(cell):
+					_risk_cells.append(cell)
+			return
 		result = DesignateDigCommandScript.new(dig_system, cells).execute()
 	if _telemetry != null and bool(result.get("ok", false)):
 		if _current_tool == Tool.DIG and _paint_action == PaintAction.DESIGNATE:
@@ -1133,6 +1186,76 @@ func _paint_to(cell_coord: Vector2i) -> void:
 		elif _current_tool == Tool.REINFORCE and _paint_action == PaintAction.DESIGNATE:
 			_stroke_reinforce_cells += (result.get("changed_cells", []) as Array).size()
 	_set_command_feedback(result)
+
+
+func _open_zone_plan(selection: Array[Vector2i]) -> void:
+	if is_instance_valid(_zone_dialog):
+		return
+	var zones = colony_simulation.get_zone_system()
+	var roots = colony_simulation.get_root_feature_system()
+	var kind := _current_zone_type()
+	var plan: Dictionary = zones.preview_units(kind, selection, roots)
+	var count: int = plan.anchors.size()
+	var zh := Localization.current().begins_with("zh")
+	var dialog := ConfirmationDialog.new()
+	_zone_dialog = dialog
+	dialog.title = _tool_name() + (" · 建設規劃" if zh else " · Construction plan")
+	dialog.ok_button_text = "確認建設" if zh else "Confirm build"
+	dialog.cancel_button_text = "重新劃區" if zh else "Redraw"
+	dialog.get_ok_button().disabled = count == 0
+	var rows := VBoxContainer.new()
+	rows.custom_minimum_size.x = 340
+	rows.add_theme_constant_override("separation", 10)
+	dialog.add_child(rows)
+	var summary := Label.new()
+	rows.add_child(summary)
+	var quantity := SpinBox.new()
+	quantity.min_value = 1 if count > 0 else 0
+	quantity.max_value = count
+	quantity.value = count
+	quantity.visible = count > 0
+	quantity.prefix = "建設數量" if zh else "Build"
+	rows.add_child(quantity)
+	var details := Label.new()
+	rows.add_child(details)
+	var reasons: Array[String] = []
+	for entry: Dictionary in plan.rejected:
+		var reason := str(entry.reason_code)
+		if not reasons.has(reason):
+			reasons.append(reason)
+	var hints := Label.new()
+	hints.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hints.custom_minimum_size.x = 340
+	for reason: String in reasons:
+		hints.text += _reason_text(reason) + "  "
+	hints.visible = not reasons.is_empty()
+	rows.add_child(hints)
+	var update := func(value: float) -> void:
+		var n := int(value)
+		var cost: int = n * int(zones.UNIT_COST[kind])
+		var seconds: int = n * int(zones.UNIT_SECONDS[kind])
+		var stock: int = colony_simulation.get_item_system().reachable_available_count("GENERAL_MATERIAL", path_service.landing(world_grid.metadata.start_cell))
+		var capacity := n * 12 if kind == ZoneScript.Type.STORAGE else n
+		var unit: String = (["床位", "儲物容量", "採集位", "加工台"] if zh else ["Beds", "Storage capacity", "Forage positions", "Workbenches"])[kind]
+		summary.text = ("%s  %d   ·   最多可建 %d 個" if zh else "%s  %d   ·   Maximum %d") % [unit, capacity, count]
+		details.text = ("建材 %d / 現有 %d   ·   工時 %d 秒" if zh else "Materials %d / %d available   ·   %d s of work") % [cost, stock, seconds]
+		if cost > stock:
+			details.text += ("\n尚欠 %d 建材，餘下單元會等候供料。" if zh else "\nShort by %d. Unfunded units will wait.") % (cost - stock)
+		zone_overlay_view.set_unit_preview(plan.anchors.slice(0, n), plan.rejected, plan.width)
+	quantity.value_changed.connect(update)
+	update.call(count)
+	dialog.confirmed.connect(func() -> void:
+		var chosen: Array = plan.anchors.slice(0, int(quantity.value))
+		_set_command_feedback(zones.confirm_units(kind, selection, chosen, roots))
+	)
+	dialog.visibility_changed.connect(func() -> void:
+		if not dialog.visible:
+			zone_overlay_view.set_unit_preview([], [], 1)
+			_zone_dialog = null
+			dialog.queue_free()
+	)
+	add_child(dialog)
+	_place_plan_dialog(dialog, selection[0])
 
 
 func _cardinal_line(from_cell: Vector2i, to_cell: Vector2i) -> Array[Vector2i]:
@@ -1190,6 +1313,16 @@ func _update_cursor() -> void:
 			dig_cursor_view.set_cursor(cell_coord, false, false, false)
 			return
 	var cancel_mode := _paint_action == PaintAction.CANCEL
+	if _current_tool in [Tool.SOIL, Tool.PLATFORM]:
+		var kind := "SOIL" if _current_tool == Tool.SOIL else "PLATFORM"
+		var selection: Array[Vector2i] = [cell_coord]
+		if not _build_cells.is_empty():
+			selection = _build_cells
+		var preview: Dictionary = seal_system.preview_build(kind, selection)
+		var valid: bool = seal_system.has_request(cell_coord) if cancel_mode else preview.ok
+		_hover_feedback = _earth_hint(kind, preview)
+		dig_cursor_view.set_cursor(cell_coord, true, valid, cancel_mode)
+		return
 	if _current_tool == Tool.SEAL:
 		var valid: bool = seal_system.has_request(cell_coord) if cancel_mode else seal_system.inspect_request(cell_coord) == "OK"
 		if cancel_mode:
@@ -1218,7 +1351,7 @@ func _update_cursor() -> void:
 		if cancel_mode:
 			_hover_feedback = tr("hover.erase_zone") % _tool_name() if valid else _reason_text("NOT_ASSIGNED")
 		elif valid:
-			_hover_feedback = tr("hover.paint_zone") % _tool_name()
+			_hover_feedback = _tool_name() + (" · 拖選至少兩格高的空間，放開預覽" if Localization.current().begins_with("zh") else " · Drag a space two cells high, release to preview")
 		else:
 			_hover_feedback = _reason_text(String(inspection.reason_code))
 		dig_cursor_view.set_cursor(cell_coord, true, valid, cancel_mode)
@@ -1649,6 +1782,7 @@ func _setup_settings_view(accessibility: Dictionary, audio_config: Dictionary) -
 		_audio_director.apply_volumes(effective_audio)
 	_settings_view.settings_changed.connect(_on_settings_changed)
 	_settings_view.resume_requested.connect(_toggle_settings)
+	_settings_view.save_and_quit_requested.connect(_quit_session)
 	_settings_view.quick_load_confirmed.connect(func() -> void:
 		_toggle_settings()
 		_request_load("quicksave")
@@ -2205,6 +2339,18 @@ func _dig_state_name(state: int) -> String:
 
 
 func _reason_text(reason_code: String) -> String:
+	var zh := Localization.current().begins_with("zh")
+	match reason_code:
+		"UNIT_WIDTH":
+			return "加工台需要連續兩格地面。" if zh else "A workbench needs two adjacent floor cells."
+		"UNIT_HEIGHT":
+			return "請框選至少兩格高的淨空。" if zh else "Select two clear cells of height."
+		"UNIT_SUPPORT":
+			return "下方需要地面或平台承托。" if zh else "Provide solid ground or a platform."
+		"UNIT_ROOT":
+			return "請在外露的食用樹根旁劃區。" if zh else "Select a position touching an exposed edible root."
+		"UNIT_CHANGED":
+			return "地形已變，請重新規劃。" if zh else "The site changed. Please redraw the plan."
 	if reason_code == "ABILITY_REQUIRED":
 		return "需要更好的鼠群工具，可在工坊加工金屬" if Localization.current().begins_with("zh") else "Better colony tools are needed — refine metal at a workshop"
 	match reason_code:
@@ -2291,6 +2437,8 @@ func _is_zone_tool() -> bool:
 
 func _tool_name() -> String:
 	match _current_tool:
+		Tool.SOIL, Tool.PLATFORM:
+			return _earth_name(_current_tool == Tool.SOIL)
 		Tool.PRODUCTION:
 			return "生產區" if Localization.current().begins_with("zh") else "Workshop"
 		Tool.SLEEPING:
@@ -2488,7 +2636,7 @@ func _build_player_toolbar() -> void:
 	var rows = get_node("UI/Root/GameplayHud/Margin/Rows")
 	rows.add_child(bar)
 	rows.move_child(bar, 1)
-	for entry: Array in [[1, Tool.DIG], [2, Tool.SLEEPING], [3, Tool.STORAGE], [4, Tool.FOOD_FORAGE], [5, Tool.SEAL], [6, Tool.REINFORCE], [7, Tool.PRODUCTION]]:
+	for entry: Array in [[1, Tool.DIG], [2, Tool.SLEEPING], [3, Tool.STORAGE], [4, Tool.FOOD_FORAGE], [5, Tool.SEAL], [6, Tool.REINFORCE], [7, Tool.PRODUCTION], [8, Tool.SOIL], [9, Tool.PLATFORM]]:
 		var value: int = entry[1]
 		var button := Button.new()
 		button.set_meta("shortcut", entry[0])
@@ -2507,10 +2655,10 @@ func _build_player_toolbar() -> void:
 
 
 func _refresh_toolbar() -> void:
-	var names: Array[String] = [tr("tool.dig"), tr("tool.sleeping"), tr("tool.storage"), tr("tool.food_forage"), tr("tool.seal"), tr("tool.reinforce"), "工坊" if Localization.current().begins_with("zh") else "Workshop"]
+	var names: Array[String] = [tr("tool.dig"), tr("tool.sleeping"), tr("tool.storage"), tr("tool.food_forage"), tr("tool.seal"), tr("tool.reinforce"), "工坊" if Localization.current().begins_with("zh") else "Workshop", _earth_name(true), _earth_name(false)]
 	for value: int in _toolbar_buttons:
 		var button: Button = _toolbar_buttons[value]
-		var short_names: Array = ["挖掘", "睡眠", "倉儲", "覓食", "封堵", "加固", "工坊"] if Localization.current().begins_with("zh") else ["Dig", "Sleep", "Store", "Forage", "Seal", "Support", "Craft"]
+		var short_names: Array = ["挖掘", "睡眠", "倉儲", "覓食", "封堵", "加固", "工坊", "填土", "平台"] if Localization.current().begins_with("zh") else ["Dig", "Sleep", "Store", "Forage", "Seal", "Support", "Craft", "Fill", "Deck"]
 		button.text = "%d %s" % [int(button.get_meta("shortcut")), short_names[value]]
 		button.tooltip_text = names[value]
 		button.set_pressed_no_signal(_current_tool == value)
@@ -2574,6 +2722,8 @@ func _quit_session() -> void:
 	if _session_started and colony_simulation != null and _tutorial != null:
 		if not _save_to_slot("autosave"):
 			_quitting = false
+			if _settings_open:
+				_settings_view.show_quit_failure()
 			return
 	_paused = true
 	if _audio_director != null:
@@ -2646,6 +2796,9 @@ func _update_hover_tip(delta: float) -> void:
 	var allowed: bool = _has_pointer_event and get_viewport().get_visible_rect().has_point(_pointer_position) and not on_ui and not _help_open and not _guide_open and not _settings_open and not _book_open and not (_start_view != null and _start_view.visible)
 	var cell := _mouse_cell()
 	var info: Dictionary = _hover_info.inspect(cell, Localization.current()) if allowed else {}
+	if _root_landmarks != null:
+		var show_positions: bool = info.get("kind", "") == "root" and _paint_action == PaintAction.NONE and not is_instance_valid(_zone_dialog)
+		_root_landmarks.highlight_root(world_grid.get_feature_id(cell) if show_positions else -1)
 	_hover_view.update_hover(info, cell, get_node("UI/Root").get_global_transform_with_canvas().affine_inverse() * _pointer_position, delta, allowed)
 
 
@@ -2669,3 +2822,114 @@ func _input(event: InputEvent) -> void:
 	if event is InputEventMouseMotion or event is InputEventMouseButton:
 		_pointer_position = event.position
 		_has_pointer_event = true
+
+func _place_plan_dialog(dialog: ConfirmationDialog, cell: Vector2i) -> void:
+	dialog.popup_centered()
+	# Keep the selected room visible when the player changes the quantity.
+	var viewport_size := Vector2i(get_viewport().get_visible_rect().size)
+	var point := world_view.get_global_transform_with_canvas() * ((Vector2(cell) + Vector2.ONE * 0.5) * _logical_cell_size)
+	var margin := 20
+	var x := margin if point.x > viewport_size.x * 0.5 else maxi(margin, viewport_size.x - dialog.size.x - margin)
+	dialog.position = Vector2i(x, maxi(36, (viewport_size.y - dialog.size.y) / 2))
+
+
+func _earth_name(soil: bool) -> String:
+	if Localization.current().begins_with("zh"):
+		return "泥土回填" if soil else "木質平台"
+	return "Soil fill" if soil else "Platform"
+
+
+func _earth_hint(kind: String, preview: Dictionary) -> String:
+	var zh := Localization.current().begins_with("zh")
+	if not preview.ok:
+		if kind == "SOIL":
+			return "請從穩固地面向上填土，保持施工位置淨空" if zh else "Fill clear space upwards from solid ground"
+		return "選取空位，單端最多延伸 2 格，兩端承托可跨 6 格" if zh else "Select open space. Reach 2 tiles from one end or span 6 between supports"
+	var stock: int = colony_simulation.get_item_system().get_total_count(preview.material_type)
+	var material := ("泥土" if zh else "soil") if kind == "SOIL" else ("建材" if zh else "materials")
+	var hint := ("需要 %d %s · 現有 %d" if zh else "Cost %d %s · Stock %d") % [preview.material_required, material, stock]
+	if stock < preview.material_required:
+		hint += " · 缺料部分將等待" if zh else " · Shortfall will wait"
+	return hint
+
+
+func _show_build_overlay(cells: Array[Vector2i]) -> void:
+	_clear_build_overlay()
+	_build_overlay = Node2D.new()
+	world_view.add_child(_build_overlay)
+	_build_overlay.z_index = 12
+	var overlay := _build_overlay
+	var snapshot := cells.duplicate()
+	overlay.draw.connect(func() -> void:
+		for cell: Vector2i in snapshot:
+			var rect := Rect2(Vector2(cell * _logical_cell_size), Vector2.ONE * _logical_cell_size)
+			overlay.draw_rect(rect, Color("f7d39762"))
+			overlay.draw_rect(rect, Color("ffe0ad"), false, 1.0)
+	)
+
+
+func _clear_build_overlay() -> void:
+	if is_instance_valid(_build_overlay):
+		_build_overlay.queue_free()
+		_build_overlay = null
+
+
+func _confirm_earth(cells: Array[Vector2i]) -> void:
+	var kind := "SOIL" if _current_tool == Tool.SOIL else "PLATFORM"
+	var preview: Dictionary = seal_system.preview_build(kind, cells)
+	var zh := Localization.current().begins_with("zh")
+	var dialog := ConfirmationDialog.new()
+	dialog.title = _earth_name(kind == "SOIL")
+	dialog.dialog_text = _earth_hint(kind, preview)
+	dialog.ok_button_text = "確認施工" if zh else "Build"
+	dialog.cancel_button_text = "取消" if zh else "Cancel"
+	dialog.get_ok_button().disabled = not preview.ok
+	add_child(dialog)
+	dialog.confirmed.connect(func() -> void:
+		if preview.ok:
+			var result: Dictionary = seal_system.request_build(kind, cells)
+			result.changed_cells = cells if result.ok else []
+			_set_command_feedback(result)
+	)
+	dialog.visibility_changed.connect(func() -> void:
+		if not dialog.visible:
+			_clear_build_overlay()
+			dialog.queue_free()
+	)
+	_place_plan_dialog(dialog, cells[0])
+
+func _confirm_removal(cells: Array[Vector2i], deck: bool) -> void:
+	var impact: Dictionary = colony_simulation.removal_impact(cells, deck)
+	var zh := Localization.current().begins_with("zh")
+	var dialog := ConfirmationDialog.new()
+	dialog.name = "SupportWarning"
+	dialog.title = ("拆除平台" if zh else "Remove platform") if deck else ("挖掘前確認" if zh else "Review excavation")
+	var lines: Array[String] = []
+	for kind: String in ["SLEEPING", "STORAGE", "FOOD_FORAGE", "PRODUCTION"]:
+		var count: int = impact.facilities.count(kind)
+		if count > 0:
+			lines.append(("%s × %d 將失去承托" if zh else "%s × %d will lose support") % [_zone_display_name(kind), count])
+	if impact.routes > 0:
+		lines.append(("%d 隻鼠鼠的路線受影響" if zh else "%d mouse routes affected") % impact.routes)
+	if lines.is_empty():
+		lines.append("鼠鼠將拆除平台並回收建材。" if zh else "Mice will remove the platform and recover the material.")
+	else:
+		lines.append("設施可能損毀，物資會掉落。" if zh else "Fixtures may break and supplies will fall.")
+	dialog.dialog_text = "\n".join(lines)
+	dialog.ok_button_text = ("確認拆除" if zh else "Remove") if deck else ("仍然挖掘" if zh else "Dig anyway")
+	dialog.cancel_button_text = "取消" if zh else "Cancel"
+	dialog.add_button("先建支撐" if zh else "Build support first", true, "support")
+	dialog.custom_action.connect(func(_action: StringName) -> void:
+		dialog.hide()
+		_set_tool(Tool.PLATFORM)
+	)
+	dialog.confirmed.connect(func() -> void:
+		var result: Dictionary = seal_system.request_dismantle(cells[0]) if deck else DesignateDigCommandScript.new(dig_system, cells).execute()
+		_set_command_feedback(result)
+	)
+	dialog.visibility_changed.connect(func() -> void:
+		if not dialog.visible:
+			dialog.queue_free()
+	)
+	add_child(dialog)
+	_place_plan_dialog(dialog, cells[0])

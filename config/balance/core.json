@@ -34,6 +34,7 @@
     "unreachable_retry_seconds": 2.0
   },
   "pathfinding": {
+    "grounded_movement": true,
     "max_walkable_water_units": 1
   },
   "water": {

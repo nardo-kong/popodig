@@ -38,6 +38,7 @@ var _water_system
 var _seal_system
 var _stability_system
 var _item_damage_fraction := 0.25
+var _gravity_dirty := true
 var _mice: Array[MouseAgent] = []
 var _storage_capacity_per_cell := 12
 var _emergency_relocation_piles: Dictionary = {}
@@ -59,6 +60,10 @@ func configure(
 	_balance = balance.duplicate(true)
 	_item_system = ItemSystemScript.new()
 	_item_system.configure(_world, _path_service)
+	if _path_service.grounded:
+		_item_system.pile_changed.connect(_mark_gravity_dirty)
+		if not _world.cell_changed.is_connected(_terrain_changed):
+			_world.cell_changed.connect(_terrain_changed)
 	_job_system = JobSystemScript.new()
 	_job_system.configure(_path_service, _item_system, _balance)
 	_zone_system = ZoneSystemScript.new()
@@ -102,7 +107,8 @@ func configure(
 		_water_system.configure(_world, feature_registry, _signal_system, _dig_system, _balance)
 		_water_system.reservoir_breached.connect(_on_reservoir_breached)
 		_water_system.danger_cleared.connect(recover_from_danger)
-	_seal_system.configure(_world, _water_system)
+	_seal_system.configure(_world, _water_system, _item_system, _dig_system)
+	_seal_system.set_occupancy_filter(_mouse_at_cell)
 	var stability_balance: Dictionary = _balance.get("stability", {})
 	_item_damage_fraction = clampf(float(stability_balance.get("item_damage_fraction", 0.25)), 0.0, 1.0)
 	_stability_system = StabilitySystemScript.new()
@@ -143,6 +149,8 @@ func fixed_tick(delta_seconds: float) -> Array[Dictionary]:
 		_water_system.fixed_tick(delta_seconds)
 	if _stability_system != null:
 		_stability_system.fixed_tick(delta_seconds)
+	if _gravity_dirty and _path_service.grounded:
+		_settle_unsupported()
 	_synchronize_zone_state()
 	if _discovery_system != null:
 		_discovery_system.fixed_tick(delta_seconds)
@@ -156,17 +164,114 @@ func fixed_tick(delta_seconds: float) -> Array[Dictionary]:
 	return results
 
 
+# Evaluate only known surfaces and active routes. No changes to the live grid.
+func removal_impact(cells: Array, deck: bool = false) -> Dictionary:
+	var removed := {}
+	var lost := {}
+	for cell: Vector2i in cells:
+		if deck:
+			removed[cell] = true
+		elif _world.is_solid(cell):
+			removed[cell] = true
+			var above := cell + Vector2i.UP
+			while _world.is_backfill(above):
+				removed[above] = true
+				above += Vector2i.UP
+			lost[above] = true
+	for platform: Vector2i in _world.get_platform_cells():
+		if not _world.has_floor(platform):
+			continue
+		if _world.is_solid(platform + Vector2i.DOWN) and not removed.has(platform + Vector2i.DOWN):
+			continue
+		if (deck and removed.has(platform)) or not _world.platform_supported(platform, {}, removed):
+			lost[platform] = true
+		else:
+			lost.erase(platform)
+	var facilities := {}
+	for foot: Vector2i in lost:
+		var zone: Zone = _zone_system.get_zone_at(foot)
+		if zone != null and zone.is_unit:
+			facilities[zone.zone_id] = zone.get_type_name()
+	var routes := 0
+	for mouse: MouseAgent in _mice:
+		var path := mouse.get_current_path()
+		for step: Vector2i in path:
+			if not lost.has(step):
+				continue
+			var grip := false
+			for side: Vector2i in [Vector2i.LEFT, Vector2i.RIGHT]:
+				for edge: Vector2i in [step + side, step + side + Vector2i.DOWN]:
+					if _world.is_solid(edge) and not removed.has(edge):
+						grip = true
+			if not grip:
+				routes += 1
+				break
+	return {"facilities": facilities.values(), "routes": routes, "danger": not facilities.is_empty() or routes > 0}
+
+
+func _mark_gravity_dirty(_pile_id: int) -> void:
+	_gravity_dirty = true
+
+
+func _terrain_changed(_cell: Vector2i, flags: int) -> void:
+	if flags & _world.CHANGE_PATHING:
+		_gravity_dirty = true
+
+
+func _settle_unsupported() -> void:
+	_gravity_dirty = false
+	var destroyed: Array[Vector2i] = []
+	var salvage: Array[Vector2i] = []
+	for zone: Zone in _zone_system.get_zones():
+		if not zone.is_unit:
+			continue
+		for foot: Vector2i in zone.cells:
+			if _world.has_floor(foot) and _world.is_traversable(foot) and _world.is_traversable(foot + Vector2i.UP):
+				continue
+			destroyed.append_array(zone.cells)
+			var site: Vector2i = foot if _world.is_traversable(foot) else _nearest_walkable_cell(foot)
+			for piece in range(zone.setup_material_delivered):
+				salvage.append(site)
+			break
+	if not destroyed.is_empty():
+		_zone_system.erase_cells(destroyed)
+		_sync_storage_references()
+		for index in range(0, salvage.size(), 2):
+			if salvage[index].x >= 0:
+				_item_system.add_pile(ItemSystemScript.GENERAL_MATERIAL, salvage[index], 1)
+	for mouse: MouseAgent in _mice:
+		var landing: Vector2i = _path_service.landing(mouse.current_cell, true)
+		if mouse.current_cell != landing:
+			var origin := mouse.current_cell
+			mouse.release_current_job()
+			mouse.current_cell = landing
+			mouse.moved.emit(mouse.mouse_id, origin, landing)
+	for pile: ItemPile in _item_system.get_piles():
+		if pile.count <= 0:
+			continue
+		var landing: Vector2i = _path_service.landing(pile.cell)
+		if landing == pile.cell:
+			continue
+		for job: ColonyJob in _job_system.get_jobs():
+			if job.source_pile_id == pile.pile_id and job.item_reservation_id >= 0:
+				_job_system.cancel(job.job_id)
+		_item_system.get_pile(pile.pile_id).cell = landing
+		_item_system.pile_changed.emit(pile.pile_id)
+
+
 func add_mouse(mouse_id: String, cell: Vector2i):
+	cell = _path_service.landing(cell, true)
 	if mouse_id.is_empty() or get_mouse(mouse_id) != null or not _path_service.is_walkable(cell):
 		return null
 	var mouse := MouseAgentScript.new(mouse_id, cell)
 	mouse.configure(_world, _path_service, _dig_system, _balance)
 	var start_value: Variant = _world.metadata.get("start_cell", cell)
 	var home_cell := cell if not start_value is Vector2i else start_value as Vector2i
-	mouse.configure_colony(_job_system, _item_system, home_cell, _balance)
+	mouse.configure_colony(_job_system, _item_system, _path_service.landing(home_cell), _balance)
 	mouse.configure_zones(_zone_system, _balance)
 	mouse.configure_environment(_seal_system, _stability_system)
 	mouse.configure_production(_production_system)
+	mouse.configure_harvest(_root_feature_system)
 	mouse.moved.connect(_on_mouse_moved)
 	_mice.append(mouse)
 	return mouse
@@ -288,6 +393,30 @@ func _synchronize_zone_state() -> void:
 	_enqueue_seal_jobs()
 	_enqueue_reinforce_jobs()
 	_enqueue_storage_jobs()
+	_evacuate_dismantling_racks()
+
+
+func _evacuate_dismantling_racks() -> void:
+	# Normal storage jobs move goods into free racks. A full store needs a reachable staging spot.
+	for rack: Zone in _zone_system.get_zones_by_type(ZoneScript.Type.STORAGE, true):
+		if not rack.dismantling:
+			continue
+		for pile_id: int in _item_system.get_pile_ids_at(rack.identity_anchor):
+			if _has_source_job(pile_id):
+				continue
+			var pile: ItemPile = _item_system.get_pile(pile_id)
+			var distances: PackedInt32Array = _path_service.build_distance_field(rack.identity_anchor)
+			var best := Vector2i(-1, -1)
+			var best_distance := 2147483647
+			for index in range(distances.size()):
+				if distances[index] <= 0 or distances[index] >= best_distance:
+					continue
+				var target: Vector2i = _world.index_to_cell(index)
+				if _world.has_floor(target) and _zone_system.get_zone_at(target) == null:
+					best_distance = distances[index]
+					best = target
+			if best.x >= 0:
+				_job_system.enqueue_haul(pile.item_type, pile_id, best, pile.available_count())
 
 
 func _cancel_invalid_seal_jobs() -> void:
@@ -349,6 +478,13 @@ func _enqueue_reinforce_jobs() -> void:
 				break
 
 
+func _mouse_at_cell(cell: Vector2i) -> bool:
+	for mouse: MouseAgent in _mice:
+		if mouse.current_cell == cell:
+			return true
+	return false
+
+
 func _enqueue_seal_jobs() -> void:
 	for request: Dictionary in _seal_system.get_requests():
 		var seal_cell: Vector2i = request.cell
@@ -359,11 +495,20 @@ func _enqueue_seal_jobs() -> void:
 				break
 		if already_enqueued:
 			continue
+		if request.get("kind", "") == "DISMANTLE":
+			for work_cell: Vector2i in _world.get_cardinal_neighbors(seal_cell):
+				if _path_service.is_walkable(work_cell) and _is_reachable_from_colony(work_cell):
+					_job_system.enqueue_dismantle(work_cell, seal_cell)
+					break
+			continue
 		var candidates: Array[Dictionary] = []
 		for pile: ItemPile in _item_system.get_piles():
-			if pile.item_type != ItemSystemScript.GENERAL_MATERIAL or pile.available_count() < int(request.material_required):
+			if pile.item_type != request.material_type or pile.available_count() < int(request.material_required):
 				continue
-			for work_cell: Vector2i in _world.get_cardinal_neighbors(seal_cell):
+			var work_sites: Array[Vector2i] = _world.get_cardinal_neighbors(seal_cell)
+			if request.get("kind", "") == "PLATFORM":
+				work_sites.append(seal_cell)
+			for work_cell: Vector2i in work_sites:
 				if not _path_service.is_walkable(work_cell):
 					continue
 				var route: Array[Vector2i] = _path_service.find_path(pile.cell, work_cell)
@@ -481,13 +626,15 @@ func _cancel_invalid_zone_jobs() -> void:
 			and zone.valid
 			and zone.cells.has(job.target_cell)
 		)
+		if valid_target and job.job_type == ColonyJobScript.Type.ZONE_SETUP and zone.dismantling and job.item_count > 0:
+			valid_target = false
 		if job.job_type != ColonyJobScript.Type.ZONE_SETUP:
 			valid_target = (
 				valid_target
 				and zone.zone_type == (ZoneScript.Type.PRODUCTION if job.job_type == ColonyJobScript.Type.PRODUCE else ZoneScript.Type.STORAGE)
 				and zone.setup_state == ZoneScript.SetupState.SET_UP
 			)
-		if valid_target and (job.worker_id.is_empty() or job.item_reservation_id >= 0):
+		if valid_target and job.item_count > 0 and (job.worker_id.is_empty() or job.item_reservation_id >= 0):
 			var source_pile: ItemPile = _item_system.get_pile(job.source_pile_id)
 			valid_target = (
 				source_pile != null
@@ -501,10 +648,13 @@ func _cancel_invalid_zone_jobs() -> void:
 func _sync_storage_references() -> void:
 	var capacities: Dictionary = {}
 	for zone: Zone in _zone_system.get_zones_by_type(ZoneScript.Type.STORAGE):
+		if zone.is_unit and (not zone.valid or zone.setup_state != ZoneScript.SetupState.SET_UP):
+			continue
 		for cell: Vector2i in zone.cells:
 			capacities[cell] = _storage_capacity_per_cell
 	for zone: Zone in _zone_system.get_zones_by_type(ZoneScript.Type.PRODUCTION, true):
-		capacities[zone.identity_anchor] = _storage_capacity_per_cell
+		if not zone.is_unit or zone.setup_state == ZoneScript.SetupState.SET_UP:
+			capacities[zone.identity_anchor] = _storage_capacity_per_cell
 	_item_system.replace_cell_capacities(capacities)
 	for zone: Zone in _zone_system.get_zones_by_type(ZoneScript.Type.STORAGE):
 		for pile_id_value: Variant in zone.storage_refs.keys():
@@ -526,22 +676,26 @@ func _enqueue_zone_setup_jobs() -> void:
 		var zone_id := int(request.zone_id)
 		if not _job_system.get_zone_jobs(zone_id, ColonyJobScript.Type.ZONE_SETUP).is_empty():
 			continue
+		if request.dismantling and request.zone_type == ZoneScript.Type.STORAGE and _item_system.get_count_at(request.anchor) > 0:
+			continue
 		var remaining := int(request.material_remaining)
 		if remaining <= 0:
+			if _job_system.enqueue_zone_setup(-1, request.anchor, 0, zone_id) != null:
+				_zone_system.begin_setup(zone_id)
 			continue
 		var candidates: Array[Dictionary] = []
 		for pile: ItemPile in _item_system.get_piles():
-			if pile.item_type != ItemSystemScript.GENERAL_MATERIAL or pile.available_count() < remaining:
+			if pile.item_type != ItemSystemScript.GENERAL_MATERIAL or pile.available_count() <= 0:
 				continue
 			var route: Array[Vector2i] = _path_service.find_path(pile.cell, request.anchor)
 			if route.is_empty():
 				continue
-			candidates.append({"pile_id": pile.pile_id, "distance": route.size() - 1})
+			candidates.append({"pile_id": pile.pile_id, "distance": route.size() - 1, "amount": mini(remaining, pile.available_count())})
 		candidates.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 			return int(a.distance) < int(b.distance) or (int(a.distance) == int(b.distance) and int(a.pile_id) < int(b.pile_id))
 		)
 		for candidate: Dictionary in candidates:
-			var job = _job_system.enqueue_zone_setup(int(candidate.pile_id), request.anchor, remaining, zone_id)
+			var job = _job_system.enqueue_zone_setup(int(candidate.pile_id), request.anchor, int(candidate.amount), zone_id)
 			if job == null:
 				continue
 			_zone_system.begin_setup(zone_id)
@@ -556,6 +710,8 @@ func _enqueue_storage_jobs() -> void:
 	if usable_zones.is_empty():
 		return
 	for pile: ItemPile in _item_system.get_piles():
+		if pile.item_type == "SOIL":
+			continue
 		if pile.count <= 0:
 			_emergency_relocation_piles.erase(pile.pile_id)
 			continue
@@ -697,6 +853,7 @@ func to_save_data() -> Dictionary:
 	return {
 		"mice": mice,
 		"items": _item_system.to_save_data(),
+		"construction": _seal_system.to_save_data(),
 		"zones": _zone_system.to_save_data(),
 		"production": _production_system.to_save_data(),
 		"collection_book": _collection_book.to_save_data(),
@@ -712,6 +869,10 @@ func apply_save_data(data: Dictionary) -> Dictionary:
 	var item_result: Dictionary = _item_system.apply_save_data(data.get("items", {}))
 	if not bool(item_result.ok):
 		return item_result
+	_gravity_dirty = true
+	var construction: Dictionary = _seal_system.apply_save_data(data.get("construction", {}))
+	if not construction.ok:
+		return construction
 	var zone_result: Dictionary = _zone_system.apply_save_data(data.get("zones", {}))
 	if not bool(zone_result.ok):
 		return zone_result

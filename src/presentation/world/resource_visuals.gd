@@ -10,6 +10,7 @@ const SOURCES := {
 	"ROOT": "res://assets/art/production/resources/root_cluster_02.png",
 }
 const PURPOSES := {
+	"SOIL": ["回填地面、堆台階或支柱。鼠鼠施工時才搬運。", "Backfill, steps or pillars. Mice haul soil only when building."],
 	"FOOD": ["鼠鼠餓了會自己取食，維持日常生活。", "Mice take food themselves when hungry."],
 	"GENERAL_MATERIAL": ["佈置睡眠區、倉儲與工坊，也用於加固和升級。", "Used to set up beds, stores and workshops, and for supports and upgrades."],
 	"STONE": ["原料：在工坊加工成建材，也用於深掘工具升級。", "Raw stone: craft building material in a workshop, or improve deep-digging tools."],

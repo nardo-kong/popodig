@@ -3,6 +3,9 @@ extends Node2D
 
 const ZoneScript = preload("res://src/domain/zones/zone.gd")
 
+var _preview_anchors: Array = []
+var _preview_rejected: Array = []
+var _preview_width := 1
 var zone_system
 var _collection_count := 0
 var cell_size := 16
@@ -30,9 +33,24 @@ func set_editing(value: bool, zone_type: int = ZoneScript.Type.SLEEPING) -> void
 	queue_redraw()
 
 
+func set_unit_preview(anchors: Array, rejected: Array, width: int) -> void:
+	_preview_anchors = anchors
+	_preview_rejected = rejected
+	_preview_width = width
+	queue_redraw()
+
+
 func _draw() -> void:
 	if zone_system == null:
 		return
+	for entry: Dictionary in _preview_rejected:
+		var rect := Rect2(Vector2(entry.cell) * cell_size, Vector2.ONE * cell_size)
+		draw_rect(rect.grow(-1.0), Color("db665e", 0.28))
+	for anchor: Vector2i in _preview_anchors:
+		var rect := Rect2(Vector2(anchor + Vector2i.UP) * cell_size, Vector2(_preview_width, 2) * cell_size)
+		draw_rect(rect.grow(-1.0), Color("92e8b4", 0.30))
+		draw_rect(rect.grow(-1.0), Color("92e8b4"), false, 1.5)
+		draw_line(rect.position + Vector2(1, rect.size.y - 2), rect.end - Vector2(1, 2), Color.WHITE, 2.0)
 	for zone: Zone in zone_system.get_zones():
 		var color := _zone_color(zone.zone_type)
 		var is_selected := editing and zone.zone_type == selected_zone_type
