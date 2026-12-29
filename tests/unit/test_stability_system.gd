@@ -50,9 +50,11 @@ func _test_weak_over_span_warns_then_collapses() -> void:
 	_assert_true(stability.is_danger_active(), "Critical span exposes an active danger region for mice")
 	_tick_seconds(stability, 9.0)
 	_assert_true(not collapsed_cells.is_empty(), "A deliberately ignored critical span collapses after the grace period")
-	for x: int in range(3, 11):
+	for x: int in range(5, 8):
 		_assert_true(not context.grid.is_excavated(Vector2i(x, 4)), "Collapsed rubble refills the excavated span (x=%d)" % x)
 		_assert_true(context.grid.is_rubble(Vector2i(x, 4)), "Collapsed cells keep a legible rubble marker (x=%d)" % x)
+	for x in [3,4,8,9,10]:
+		_assert_true(context.grid.is_traversable(Vector2i(x,4)), "Tunnel ends survive local collapse")
 	_assert_true(not context.grid.is_rubble(Vector2i(3, 6)), "Never-excavated terrain carries no rubble marker")
 	var reopened: bool = context.grid.set_excavated(Vector2i(5, 4), true, true)
 	_assert_true(reopened, "Ordinary dig can reopen a collapsed rubble cell")
@@ -152,7 +154,7 @@ func _test_protected_cells_never_collapse() -> void:
 	grid.set_protected(Vector2i(6, 4), true)
 	_tick_seconds(context.stability, 12.0)
 	_assert_true(grid.is_excavated(Vector2i(6, 4)) and grid.is_traversable(Vector2i(6, 4)), "Protected open cells are never filled by collapse")
-	_assert_true(not grid.is_excavated(Vector2i(4, 4)), "Unprotected neighbours of the protected cell still collapse")
+	_assert_true(not grid.is_excavated(Vector2i(7, 4)), "Unprotected neighbours of the protected cell still collapse")
 
 
 func _test_support_only_improves_local_score() -> void:
@@ -269,4 +271,4 @@ func _test_safe_start() -> void:
 	_tick_seconds(context.stability, 12.0)
 	_assert_true(context.grid.is_traversable(Vector2i(6, 4)), "Starter safety area survives adjacent collapse")
 	_assert_equal(context.stability.get_warning_level(Vector2i(6, 4)), 0, "Starter radius teaches rewards before collapse pressure")
-	_assert_true(context.grid.is_rubble(Vector2i(15, 4)), "Safety radius leaves distant hazard active")
+	_assert_true(context.grid.is_rubble(Vector2i(11, 4)), "Safety radius leaves distant hazard active")

@@ -446,6 +446,9 @@ func _ready() -> void:
 	add_child(planner)
 	planner.setup(self)
 	if _loaded_from_save:planner.plan.load_queue(_loaded_start_document.data.get("build_queue",[]))
+	if _loaded_from_save and _has_user_argument("--resume-cave") and colony_simulation.get_stability_system().is_danger_active():
+		_paused=true
+		planner.message("屋頂有坍塌風險，已暫停  ·  6 立柱  ·  空白鍵繼續")
 	_reveal_connected_caves()
 	get_tree().auto_accept_quit = false
 	if _has_user_argument("--verify-playtest"):
@@ -1203,7 +1206,7 @@ func _paint_to(cell_coord: Vector2i) -> void:
 			var reinforce_result: Dictionary = (
 				stability.cancel_request(cell)
 				if _paint_action == PaintAction.CANCEL
-				else stability.request_reinforce(cell)
+				else stability.request_reinforce(cell,planner.MATERIALS[planner.post_index] if planner!=null else "GENERAL_MATERIAL")
 			)
 			if bool(reinforce_result.ok):
 				changed.append(cell)
@@ -3006,6 +3009,14 @@ func _tool_tip(cell: Vector2i) -> Dictionary:
 		var state = colony_simulation.get_production_system().status(shop.zone_id)
 		return {"kind":"zone","title":"工坊 · 生產管理","body":_development_view._status_text(state),"action":"左鍵開啟工坊，選擇配方和查看進度。"}
 	var solid: bool = world_grid.is_solid(cell)
+	var stability = colony_simulation.get_stability_system()
+	if not solid and stability.spans.has(cell) and _current_tool in [Tool.DIG,Tool.REINFORCE]:
+		var span = stability.spans[cell]
+		if stability.get_warning_level(cell)>0:
+			info.title = ["穩定","天花板落沙","屋頂出現裂紋","屋頂即將坍塌"][span.level]
+			info.body = "無支撐跨度 %d 格，負荷 %s / %d。"%[span.cells.size(),str(span.load),span.limit]
+			info.action = "已安排立柱，右鍵取消。" if stability.has_request(cell) else "按 6 選支柱，點屋頂正下方的空格。"
+			return info
 	if _current_tool != Tool.DIG or _paint_action == PaintAction.CANCEL:
 		if dig_cursor_view.visible and not dig_cursor_view.valid:
 			info.body = _tool_name() + (" · 此處不可操作" if zh else " · unavailable here")

@@ -44,6 +44,10 @@ const DEFAULT_CONFIG := {
 	"item_damage_fraction": 0.25,
 }
 
+var revision := 0
+var impact_cells := {}
+var posts := {} # roof -> built foot and recipe
+var spans := {} # open ceiling cell -> shared assessment
 var _world
 var _feature_registry
 var _dig_system
@@ -102,6 +106,9 @@ func configure(
 	_thresholds = [int(thresholds[0]), int(thresholds[1]), int(thresholds[2])]
 	if _thresholds[0] <= 0 or _thresholds[1] <= _thresholds[0] or _thresholds[2] <= _thresholds[1]:
 		_thresholds = [35, 60, 80]
+	impact_cells.clear()
+	posts.clear()
+	spans.clear()
 	_pending_rows.clear()
 	_deadlines.clear()
 	_requests.clear()
@@ -122,6 +129,7 @@ func _evaluate_row_range(from_row: int, to_row: int) -> void:
 		return
 	for row: int in range(maxi(0, from_row), mini(_world.height - 1, to_row) + 1):
 		_evaluate_row(row)
+	_update_impact()
 
 
 func fixed_tick(delta_seconds: float) -> Dictionary:
@@ -133,21 +141,26 @@ func fixed_tick(delta_seconds: float) -> Dictionary:
 	}
 	if delta_seconds <= 0.0 or _world == null:
 		return result
+	if not _pending_rows.is_empty():
+		result.rows_evaluated += _drain_pending_rows(256)
 	result.collapses += _advance_deadlines(delta_seconds)
-	result.rows_evaluated += _drain_pending_rows(256)
+	if not _pending_rows.is_empty():
+		result.rows_evaluated += _drain_pending_rows(256)
 	result.cells_filled = _collapsed_cells_total
 	result.critical_cells = _critical_cells.size()
 	return result
 
 
-func request_reinforce(cell: Vector2i) -> Dictionary:
+func request_reinforce(cell: Vector2i, material := "GENERAL_MATERIAL") -> Dictionary:
+	if material not in ["GENERAL_MATERIAL","STONE","METAL"]:
+		return _result(false,"INVALID_MATERIAL",-1,cell)
 	var reason := inspect_request(cell)
 	if reason != REASON_OK:
 		return _result(false, reason, -1, cell)
 	var request := {
 		"request_id": _next_request_id,
 		"cell": cell,
-		"material_type": "GENERAL_MATERIAL",
+		"material_type": material,
 		"material_required": _reinforce_material_required,
 	}
 	_next_request_id += 1
@@ -186,6 +199,8 @@ func complete_reinforcement(cell: Vector2i, delivered_material: int) -> Dictiona
 		_cancel_internal(cell, REASON_NO_ROOF)
 		return _result(false, REASON_NO_ROOF, int(request.request_id), cell)
 	_mutating = true
+	var foot = post_foot(cell)
+	posts[roof] = {"foot":foot,"material":request.material_type}
 	_world.set_reinforced(roof, true)
 	_mutating = false
 	_requests.erase(cell)
@@ -255,7 +270,7 @@ func is_danger_active() -> bool:
 
 
 func is_cell_in_danger_region(cell: Vector2i) -> bool:
-	return _critical_cells.has(cell)
+	return impact_cells.has(cell)
 
 
 func get_danger_cells() -> Array[Vector2i]:
@@ -292,6 +307,11 @@ func queue_region(cell: Vector2i) -> void:
 
 
 func _drain_pending_rows(limit: int) -> int:
+	# Include both halves of formerly connected stepped ceilings.
+	for cell in spans.keys():
+		if _pending_rows.has(cell.y-1):
+			for member in spans[cell].cells:
+				_pending_rows[member.y-1] = true
 	var processed := 0
 	var keys: Array = _pending_rows.keys()
 	keys.sort()
@@ -303,28 +323,135 @@ func _drain_pending_rows(limit: int) -> int:
 		if row >= 0 and (_world == null or row < _world.height):
 			_evaluate_row(row)
 		processed += 1
+	if processed>0: _update_impact()
 	return processed
 
 
+func _update_impact():
+	revision += 1
+	impact_cells.clear()
+	for p in _critical_cells:
+		if spans.has(p) and spans[p].weak==p:
+			for cell in fall_zone(spans[p]):
+				impact_cells[cell] = p
+
+
+func post_foot(cell: Vector2i) -> Vector2i:
+	while _is_open(cell + Vector2i.DOWN):
+		cell += Vector2i.DOWN
+	return cell
+
+
 func _evaluate_row(row_y: int) -> void:
-	var width: int = _world.width
-	var desired: Dictionary = {}
-	var x := 0
-	while x < width:
-		if not _is_roof_cell(Vector2i(x, row_y)):
-			x += 1
+	var covered := {}
+	for x in _world.width:
+		var roof := Vector2i(x,row_y)
+		var cell := roof + Vector2i.DOWN
+		if covered.has(cell):
 			continue
-		var run_start := x
-		while x < width and _is_roof_cell(Vector2i(x, row_y)):
-			x += 1
-		var run_end := x
-		var left_grounded := run_start == 0 or _is_grounded_end(Vector2i(run_start - 1, row_y))
-		var right_grounded := run_end >= width or _is_grounded_end(Vector2i(run_end, row_y))
-		_evaluate_run(row_y, run_start, run_end, left_grounded, right_grounded, desired)
-	for open_x: int in range(width):
-		var open_cell := Vector2i(open_x, row_y + 1)
-		var level := int(desired.get(open_x, LEVEL_STABLE))
-		_apply_warning(open_cell, level)
+		if not _is_roof_cell(roof) or _is_support_member(roof):
+			spans.erase(cell)
+			_apply_warning(cell,LEVEL_STABLE)
+			continue
+		var info := assess(roof)
+		var fresh := false
+		for member in info.cells:
+			covered[member] = true
+			spans[member] = info
+			if info.level == LEVEL_CRITICAL and not _critical_cells.has(member) and not _is_safe_start(member):
+				fresh = true
+			_apply_warning(member,info.level)
+		if fresh:
+			critical_warning.emit(fall_zone(info))
+
+
+# Follow an exposed roof only where both sides share open space.
+func next_roof(roof: Vector2i, dx: int) -> Vector2i:
+	for dy in [0,-1,1]:
+		var other := roof + Vector2i(dx,dy)
+		if not _is_roof_cell(other):
+			continue
+		if dy != 0 and not _is_open(Vector2i(other.x if dy < 0 else roof.x, maxi(roof.y,other.y)+1)):
+			continue
+		return other
+	return Vector2i(-1,-1)
+
+
+func assess(roof: Vector2i) -> Dictionary:
+	var cells := [roof + Vector2i.DOWN]
+	var anchors := []
+	var load_value := 0.0
+	for dx in [-1,1]:
+		var cursor := roof
+		while true:
+			var n := next_roof(cursor,dx)
+			if n.x < 0:
+				var end := cursor + Vector2i(dx,0)
+				if _is_grounded_end(end):
+					anchors.append(end)
+				else:
+					load_value += 0.5
+				break
+			if _is_support_member(n):
+				anchors.append(n)
+				break
+			cursor = n
+			if dx < 0: cells.push_front(n+Vector2i.DOWN)
+			else: cells.append(n+Vector2i.DOWN)
+	var limit := int(_config.span_high)
+	var weakest: Vector2i = cells[0]
+	var best := -INF
+	for i in cells.size():
+		var p: Vector2i = cells[i]
+		var strength := int(_span_by_material.get(_world.get_material(p+Vector2i.UP),_config.span_moderate))
+		limit = mini(limit,strength)
+		var wet: bool = _world.get_water_units(p)>0
+		load_value += 2.0 if wet else 1.0
+		var score := float(mini(i+1,cells.size()-i)) * (2.0 if wet else 1.0) / strength
+		if score > best and not _is_safe_start(p) and not _world.is_protected(p):
+			weakest = p
+			best = score
+	var ratio := load_value / maxi(limit,1)
+	var level := LEVEL_CRITICAL if ratio>=1 else LEVEL_CRACKING if ratio>=_cracking_ratio else LEVEL_CRUMBS if ratio>=_crumbs_ratio else LEVEL_STABLE
+	return {"cells":cells,"anchors":anchors,"weak":weakest,"limit":limit,"load":load_value,"level":level if best > -INF else LEVEL_STABLE}
+
+
+func preview(cuts: Array, focus := Vector2i(-1,-1)) -> Dictionary:
+	if cuts.is_empty(): return {}
+	var sim = get_script().new()
+	sim._world = _world.forecast_copy()
+	sim._feature_registry = _feature_registry
+	sim._config = _config
+	sim._span_by_material = _span_by_material
+	sim._safe_start_radius = _safe_start_radius
+	sim._crumbs_ratio = _crumbs_ratio
+	sim._cracking_ratio = _cracking_ratio
+	var candidates := {}
+	for p in cuts:
+		if sim._world.set_excavated(p,true):
+			for dx in [-1,0,1]:
+				for dy in [-2,-1,0]:
+					candidates[p+Vector2i(dx,dy)] = true
+	for roof in posts:
+		if sim.post_foot(roof+Vector2i.DOWN) != posts[roof].foot:
+			sim._world.set_reinforced(roof,false)
+			candidates[roof] = true
+	var worst := {}
+	var seen := {}
+	for roof in candidates:
+		if seen.has(roof) or not sim._is_roof_cell(roof) or sim._is_support_member(roof): continue
+		var info: Dictionary = sim.assess(roof)
+		for p in info.cells: seen[p+Vector2i.UP] = true
+		if focus.x>=0:
+			var nearby=false
+			for member in info.cells:
+				if absi(member.x-focus.x)<=1 and absi(member.y-focus.y)<=2:
+					nearby=true
+					break
+			if not nearby and not posts.has(roof):continue
+		if worst.is_empty() or info.level > worst.level or (info.level == worst.level and info.load/info.limit > worst.load/worst.limit):
+			worst = info
+	return worst
 
 
 func _is_roof_cell(cell: Vector2i) -> bool:
@@ -341,73 +468,6 @@ func _is_grounded_end(cell: Vector2i) -> bool:
 	return not _is_open(cell + Vector2i.DOWN)
 
 
-func _evaluate_run(
-	row_y: int,
-	run_start: int,
-	run_end: int,
-	left_grounded: bool,
-	right_grounded: bool,
-	desired: Dictionary
-) -> void:
-	var members: Array[int] = []
-	for member_x: int in range(run_start, run_end):
-		members.append(member_x)
-	var supports: Dictionary = {}
-	for member_x: int in members:
-		if _is_support_member(Vector2i(member_x, row_y)):
-			supports[member_x] = true
-	var weak: Array[int] = []
-	var left_anchored := left_grounded
-	for member_x: int in members:
-		if supports.has(member_x):
-			if not weak.is_empty():
-				_rate_segment(row_y, weak, left_anchored, true, desired)
-				weak = []
-			left_anchored = true
-		else:
-			weak.append(member_x)
-	if not weak.is_empty():
-		_rate_segment(row_y, weak, left_anchored, right_grounded, desired)
-
-
-func _rate_segment(row_y: int, members: Array[int], left_anchor: bool, right_anchor: bool, desired: Dictionary) -> void:
-	var allowed := _allowed_span(members, row_y)
-	var effective_length := float(members.size())
-	# Phase 14 (spec 09 §10, provisional rule enabled): standing water against
-	# a ceiling weakens it — each flooded bay counts double toward the span,
-	# so a fully flooded run carries one band weaker while a single wet cell
-	# only stresses its own bay. Moisture visuals telegraph the wet cells.
-	if _world != null:
-		for member_x: Variant in members:
-			if int(_world.get_water_units(Vector2i(int(member_x), row_y + 1))) > 0:
-				effective_length += 1.0
-	if not left_anchor:
-		effective_length += 0.5
-	if not right_anchor:
-		effective_length += 0.5
-	var ratio := effective_length / float(maxi(1, allowed))
-	var level := LEVEL_STABLE
-	if ratio >= 1.0:
-		level = LEVEL_CRITICAL
-	elif ratio >= _cracking_ratio:
-		level = LEVEL_CRACKING
-	elif ratio >= _crumbs_ratio:
-		level = LEVEL_CRUMBS
-	for member_x: Variant in members:
-		var open_cell := Vector2i(int(member_x), row_y + 1)
-		desired[open_cell.x] = maxi(int(desired.get(open_cell.x, LEVEL_STABLE)), level)
-
-
-func _allowed_span(members: Array[int], row_y: int) -> int:
-	var weakest := maxi(1, int(_config.get("span_high", 12)))
-	for member_x: Variant in members:
-		var cell := Vector2i(int(member_x), row_y)
-		var material: int = _world.get_material(cell)
-		var span: int = int(_span_by_material.get(material, maxi(1, int(_config.get("span_moderate", 6)))))
-		weakest = mini(weakest, span)
-	return weakest
-
-
 func _apply_warning(open_cell: Vector2i, level: int) -> void:
 	if not _is_open(open_cell) or _is_safe_start(open_cell):
 		level = LEVEL_STABLE
@@ -419,6 +479,9 @@ func _apply_warning(open_cell: Vector2i, level: int) -> void:
 			value = _thresholds[1]
 		LEVEL_CRITICAL:
 			value = _thresholds[2] + 5
+	if level != LEVEL_CRITICAL and _critical_cells.has(open_cell):
+		_deadlines.erase(open_cell)
+		_note_critical_removed(open_cell)
 	var previous_level := get_warning_level(open_cell)
 	if previous_level == level and not (level == LEVEL_CRITICAL and not _deadlines.has(open_cell)):
 		return
@@ -430,9 +493,7 @@ func _apply_warning(open_cell: Vector2i, level: int) -> void:
 		if not _deadlines.has(open_cell):
 			_deadlines[open_cell] = _critical_grace_seconds
 		if not _critical_cells.has(open_cell):
-			var newly_critical: Array[Vector2i] = [open_cell]
 			_critical_cells[open_cell] = true
-			critical_warning.emit(newly_critical)
 	else:
 		_deadlines.erase(open_cell)
 		_note_critical_removed(open_cell)
@@ -458,59 +519,33 @@ func _advance_deadlines(delta_seconds: float) -> int:
 	expired.sort_custom(func(a: Vector2i, b: Vector2i) -> bool:
 		return a.y < b.y or (a.y == b.y and a.x < b.x)
 	)
-	var groups := _group_adjacent(expired)
-	for group: Array[Vector2i] in groups:
-		_perform_collapse(group)
-	return groups.size()
+	var count := 0
+	for p in expired:
+		if not _deadlines.has(p) or not spans.has(p): continue
+		var info: Dictionary = spans[p]
+		for member in info.cells:
+			if _deadlines.has(member):
+				_deadlines[member] = _critical_grace_seconds
+		_perform_collapse(info)
+		count += 1
+	return count
 
 
-func _group_adjacent(cells: Array[Vector2i]) -> Array[Array]:
-	var remaining: Dictionary = {}
-	for cell: Vector2i in cells:
-		remaining[cell] = true
-	var groups: Array[Array] = []
-	while not remaining.is_empty():
-		var seed_cell: Vector2i = remaining.keys()[0]
-		remaining.erase(seed_cell)
-		var group: Array[Vector2i] = [seed_cell]
-		var queue: Array[Vector2i] = [seed_cell]
-		var head := 0
-		while head < queue.size():
-			var current: Vector2i = queue[head]
-			head += 1
-			for offset: Vector2i in [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN, Vector2i(-1, -1), Vector2i(1, -1), Vector2i(-1, 1), Vector2i(1, 1)]:
-				var neighbor: Vector2i = current + offset
-				if remaining.has(neighbor):
-					remaining.erase(neighbor)
-					group.append(neighbor)
-					queue.append(neighbor)
-		group.sort_custom(func(a: Vector2i, b: Vector2i) -> bool:
-			return a.y < b.y or (a.y == b.y and a.x < b.x)
-		)
-		groups.append(group)
-	return groups
+func fall_zone(info: Dictionary) -> Array[Vector2i]:
+	var zone: Array[Vector2i] = []
+	for cell in info.cells:
+		if absi(cell.x-info.weak.x)>mini(1,_max_collapse_radius): continue
+		while _is_open(cell) and not _world.is_protected(cell) and not _is_safe_start(cell):
+			zone.append(cell)
+			cell += Vector2i.DOWN
+	return zone
 
 
-func _perform_collapse(expired_seeds: Array[Vector2i]) -> void:
-	var cluster: Dictionary = {}
-	for seed_cell: Vector2i in expired_seeds:
-		if _is_open(seed_cell) and not _is_safe_start(seed_cell):
-			cluster[seed_cell] = true
-	var frontier: Array[Vector2i] = expired_seeds.duplicate()
-	while not frontier.is_empty():
-		var current: Vector2i = frontier.pop_front()
-		for neighbor: Vector2i in _world.get_cardinal_neighbors(current):
-			if cluster.has(neighbor) or not _is_open(neighbor) or _is_safe_start(neighbor):
-				continue
-			# Collapse stops where supported ground begins: stone, seals,
-			# reinforcement, roots and protected cells arrest the debris field.
-			var ceiling := neighbor + Vector2i.UP
-			if _world.is_in_bounds(ceiling) and _world.is_solid(ceiling) and _is_support_member(ceiling):
-				continue
-			if not _within_collapse_radius(neighbor, expired_seeds):
-				continue
-			cluster[neighbor] = true
-			frontier.append(neighbor)
+func _perform_collapse(info: Dictionary) -> void:
+	var cluster := {}
+	for p in fall_zone(info):
+		if not _is_open(p+Vector2i.DOWN):
+			cluster[p] = true
 	var filled: Array[Vector2i] = []
 	var cells: Array = cluster.keys()
 	cells.sort_custom(func(a: Variant, b: Variant) -> bool:
@@ -532,15 +567,6 @@ func _perform_collapse(expired_seeds: Array[Vector2i]) -> void:
 	if not filled.is_empty():
 		_queue_row_range(filled[0].y - 3, filled[-1].y + 3)
 		region_collapsed.emit(filled, 0)
-
-
-func _within_collapse_radius(candidate: Vector2i, seeds: Array[Vector2i]) -> bool:
-	for seed_cell: Vector2i in seeds:
-		var dx := absi(candidate.x - seed_cell.x)
-		var dy := absi(candidate.y - seed_cell.y)
-		if maxi(dx, dy) <= _max_collapse_radius:
-			return true
-	return false
 
 
 func _displace_water_before_fill(cell: Vector2i, cluster: Dictionary) -> void:
@@ -614,6 +640,13 @@ func _mark_region_dirty(cell: Vector2i) -> void:
 func _on_world_cell_changed(cell: Vector2i, change_flags: int) -> void:
 	if _mutating:
 		return
+	if change_flags & WorldGridScript.CHANGE_TERRAIN:
+		for roof in posts.keys():
+			if cell.x != roof.x: continue
+			if not _world.is_solid(roof) or not _is_open(roof+Vector2i.DOWN) or post_foot(roof+Vector2i.DOWN) != posts[roof].foot:
+				posts.erase(roof)
+				_world.set_reinforced(roof,false)
+				_queue_row_range(roof.y-1,roof.y+1)
 	# CHANGE_WATER included: flooded ceilings weaken spans (Phase 14, spec 09
 	# §10), so water entering or leaving a tunnel must re-rate the roof run.
 	if (change_flags & (WorldGridScript.CHANGE_TERRAIN | WorldGridScript.CHANGE_STABILITY | WorldGridScript.CHANGE_WATER)) != 0:
@@ -652,6 +685,7 @@ func to_save_data() -> Dictionary:
 		requests.append({
 			"request_id": int(request.request_id),
 			"cell": [cell.x, cell.y],
+			"material_type": request.material_type,
 			"material_required": int(request.material_required),
 		})
 	var critical: Array = []
@@ -661,6 +695,7 @@ func to_save_data() -> Dictionary:
 	for row: Variant in _pending_rows.keys():
 		pending_rows.append(int(row))
 	return {
+		"posts": posts.keys().map(func(p): return [p.x,p.y,posts[p].foot.y,posts[p].material]),
 		"deadlines": deadlines,
 		"requests": requests,
 		"next_request_id": _next_request_id,
@@ -673,6 +708,10 @@ func to_save_data() -> Dictionary:
 
 
 func apply_save_data(data: Dictionary) -> Dictionary:
+	posts.clear()
+	for row in data.get("posts",[]):
+		if row is not Array or row.size()!=4: return {"ok":false,"error":"Malformed post"}
+		posts[Vector2i(row[0],row[1])] = {"foot":Vector2i(row[0],row[2]),"material":row[3]}
 	_deadlines.clear()
 	for entry: Variant in data.get("deadlines", []):
 		if entry is not Array or entry.size() != 3:
@@ -689,7 +728,7 @@ func apply_save_data(data: Dictionary) -> Dictionary:
 		_requests[cell] = {
 			"request_id": int(entry.request_id),
 			"cell": cell,
-			"material_type": "GENERAL_MATERIAL",
+			"material_type": entry.get("material_type","GENERAL_MATERIAL"),
 			"material_required": int(entry.material_required),
 		}
 		_next_request_id = maxi(_next_request_id, int(entry.request_id) + 1)
@@ -705,6 +744,7 @@ func apply_save_data(data: Dictionary) -> Dictionary:
 	_completed_count = int(data.get("completed_count", 0))
 	_collapsed_cells_total = int(data.get("collapsed_cells_total", 0))
 	_absorbed_water_units = int(data.get("absorbed_water_units", 0))
+	_evaluate_row_range(0,_world.height-1)
 	return {"ok": true, "error": ""}
 
 

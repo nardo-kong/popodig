@@ -491,7 +491,7 @@ func _draw_stability_information(cell_coord: Vector2i, rect: Rect2) -> void:
 		draw_rect(rect.grow(-1.0), Color("5d4934", 0.5), false, 1.0)
 	# Reinforced roof support: timber frame prop (beam + posts) with shadow,
 	# replacing the Phase 8 placeholder lines.
-	if world_grid.is_reinforced(cell_coord):
+	if world_grid.is_reinforced(cell_coord) and (stability_system==null or not stability_system.posts.has(cell_coord)):
 		var beam := Rect2(rect.position + Vector2(1.0, 2.0), Vector2(rect.size.x - 2.0, 3.0))
 		draw_rect(beam.grow(0.5), Color(0.0, 0.0, 0.0, 0.25), true)
 		draw_rect(beam, Color("c9a86a"), true)
@@ -510,16 +510,7 @@ func _draw_stability_information(cell_coord: Vector2i, rect: Rect2) -> void:
 	var value: int = int(world_grid.get_stability_base(cell_coord))
 	if value > 0 and world_grid.is_traversable(cell_coord):
 		var thresholds: Array = world_grid.metadata.get("signal_thresholds", {}).get("instability", [35, 60, 80])
-		if value >= int(thresholds[2]):
-			var center := rect.get_center()
-			draw_colored_polygon(PackedVector2Array([
-				Vector2(center.x, center.y - 5.0),
-				Vector2(center.x + 5.0, center.y + 4.0),
-				Vector2(center.x - 5.0, center.y + 4.0),
-			]), Color("ef7c54", 0.92))
-			draw_rect(Rect2(center + Vector2(-0.75, -2.0), Vector2(1.5, 3.5)), Color("2b1d16"), true)
-			draw_rect(Rect2(center + Vector2(-0.75, 2.2), Vector2(1.5, 1.5)), Color("2b1d16"), true)
-		elif value >= int(thresholds[1]):
+		if value >= int(thresholds[1]):
 			# Branching cracks: a main fissure plus one hash-derived offshoot,
 			# wide enough to read at far zoom but still terrain-colored.
 			var crack_hash := absi(cell_coord.x * 37039 + cell_coord.y * 65537)

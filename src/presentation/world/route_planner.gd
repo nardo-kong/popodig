@@ -1,4 +1,11 @@
 extends Node2D
+var forecast := {}
+var post_index := 0
+var post_button
+const MATERIALS = ["GENERAL_MATERIAL","STONE","METAL"]
+const TITLES = ["木柱","石柱","金屬柱"]
+var elapsed := 0.0
+var suggested := Vector2i(-1,-1)
 var game
 var plan=preload("res://src/application/services/build_plan.gd").new()
 var active=false
@@ -60,6 +67,21 @@ func setup(g):
 	apply=button("確認施工 ↵",confirm)
 	rescue=button("定位求救",locate)
 	button("停止後續",stop_queue)
+	post_button=button("6 木柱",cycle_post)
+	refresh()
+
+func cycle_post():
+	if active:
+		message("確認規劃後再立柱")
+		return
+	if not forecast.is_empty() and forecast.level>0: suggested=forecast.weak
+	if game._current_tool == game.Tool.REINFORCE:
+		post_index=(post_index+1)%3
+		if post_index==2 and game.colony_simulation.get_capabilities().level<1:
+			post_index=0
+			message("升級加固工具後可用金屬柱")
+	game._set_tool(game.Tool.REINFORCE)
+	post_button.text="6 "+TITLES[post_index]
 	refresh()
 
 func select(kind):
@@ -130,6 +152,7 @@ func handle(e):
 			KEY_J:select("LADDER");return true
 			KEY_K:select("LIFT");return true
 			KEY_R:locate();return true
+			KEY_6:cycle_post();return true
 		if active:
 			match e.keycode:
 				KEY_ESCAPE:toggle();return true
@@ -180,6 +203,7 @@ func handle(e):
 	return true
 
 func _process(dt):
+	if not game._paused: elapsed+=dt
 	timer-=dt
 	hint_time-=dt
 	var modal=game.world_camera.input_blocked or is_instance_valid(game._zone_dialog)
@@ -195,14 +219,36 @@ func _process(dt):
 			if game.path_service.find_path(m.current_cell,home).is_empty():trapped.append(m.current_cell)
 		refresh()
 	if modal:return
+	if not game._paused and not game.colony_simulation.get_stability_system().spans.is_empty():queue_redraw()
 	if not stroke.is_empty() and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 		stroke=[]
 		queue_redraw()
 	var p=game._mouse_cell()
-	var key=[p,current(),game.path_service.get_topology_revision(),active,game._has_pointer_event,game.dig_system.get_designated_count()]
+	var key=[p,game.colony_simulation.get_stability_system().revision,stroke.duplicate(),plan.draft.size(),game._current_tool,current(),game.path_service.get_topology_revision(),active,game._has_pointer_event,game.dig_system.get_designated_count()]
 	if last!=key:
 		last=key
 		plan.route=[]
+		forecast={}
+		var system=game.colony_simulation.get_stability_system()
+		if current()=="DIG" and game._has_pointer_event:
+			var cuts=[]
+			var queued=game.dig_system.get_designated_cells()
+			if game._paint_action==game.PaintAction.DESIGNATE or game.world_grid.is_solid(p):
+				cuts.append_array(queued)
+				cuts.append_array(game._risk_cells)
+			for step in plan.draft:
+				if step.kind=="DIG":cuts.append_array(step.cells)
+			if not stroke.is_empty():cuts.append_array(stroke)
+			elif game.world_grid.is_solid(p) and game.world_view.get_node("FogOfWar").distance_to_frontier(p)<=1:
+				cuts.append(p)
+			if not cuts.is_empty():
+				forecast=system.preview(cuts,p)
+				if forecast.is_empty() and system.spans.has(p):forecast=system.spans[p]
+			elif system.spans.has(p): forecast=system.spans[p]
+			elif game.world_grid.is_traversable(p):
+				var top=p
+				while game.world_grid.is_traversable(top+Vector2i.UP):top+=Vector2i.UP
+				forecast=system.spans.get(top,{})
 		if not active:
 			plan.warning=""
 			if current()=="DIG" and game._has_pointer_event and game.world_grid.is_solid(p) and game.world_view.get_node("FogOfWar").distance_to_frontier(p)<=1:plan.preview(p)
@@ -213,6 +259,7 @@ func _process(dt):
 
 func refresh():
 	var k=current()
+	post_button.visible=not active
 	for i in [6,7]:bar.get_child(i).visible=active
 	bar.get_child(0).text="Esc  取消" if active else "P  規劃"
 	bar.get_child(9).visible=not plan.queue.is_empty()
@@ -232,6 +279,16 @@ func refresh():
 	elif not plan.route.is_empty():msg="青點為預計站位   ·   路程 %d 格   ·   向上可挖兩格"%(plan.route.size()-1)
 	elif not mode.is_empty():msg+="  ·  每格 "+("1 金屬，需加固工具" if k=="LIFT" else "1 建材")+"   左鍵拖建   右鍵拆除"
 	else:msg+="   ·   徒手攀爬 2 格   /   向上挖 2 格   /   按 P 暫停規劃"
+	if game._current_tool==game.Tool.REINFORCE and hint_time<=0:
+		var count=game.colony_simulation.get_item_system().get_total_count(MATERIALS[post_index])
+		msg=TITLES[post_index]+"  ·  需要 1 "+ResourceVisuals.title(MATERIALS[post_index],"zh")+"（庫存 %d）  ·  點天花板下方，按 6 換材質"%count
+	if not forecast.is_empty() and k=="DIG" and plan.error.is_empty() and hint_time<=0:
+		var risk=["穩定","落沙","裂紋","危急"][forecast.level]
+		var text="跨度 %d 格  ·  負荷 %s/%d  ·  %s"%[forecast.cells.size(),str(forecast.load),forecast.limit,risk]
+		if forecast.level>0:text+="   ◆ 建議立柱" if active else "   ◆ 建議立柱（6）"
+		if forecast.level==3 and game.colony_simulation.get_stability_system()._deadlines.has(forecast.weak):
+			text+="  %d 秒"%ceili(game.colony_simulation.get_stability_system()._deadlines[forecast.weak])
+		msg=text+("   |   "+msg if active or not plan.warning.is_empty() else "")
 	report.text=msg
 	var size=panel.get_combined_minimum_size()
 	panel.size=size
@@ -239,6 +296,53 @@ func refresh():
 	queue_redraw()
 
 func _draw():
+	var system=game.colony_simulation.get_stability_system()
+	var fog=game.world_view.get_node("FogOfWar")
+	for roof in system.posts:
+		var post=system.posts[roof]
+		var color={"GENERAL_MATERIAL":"ce8950","STONE":"a5a6b3","METAL":"73c9dc"}.get(post.material,"ce8950")
+		for y in range(roof.y+1,post.foot.y+1):
+			var origin=Vector2(roof.x,y)*16
+			draw_rect(Rect2(origin+Vector2(5,0),Vector2(6,16)),Color("37271f"))
+			draw_rect(Rect2(origin+Vector2(6,0),Vector2(4,16)),Color(color))
+			draw_rect(Rect2(origin+Vector2(6,0),Vector2(1,16)),Color("ffe9bd",.55))
+			for dy in [0,13]:
+				var wide=(dy==0 and y==roof.y+1) or (dy==13 and y==post.foot.y)
+				draw_rect(Rect2(origin+Vector2(1 if wide else 4,dy),Vector2(14 if wide else 8,3)),Color(color).darkened(.25))
+				draw_circle(origin+Vector2(8,dy+1),.8,Color("ffde99"))
+	if game._current_tool==game.Tool.REINFORCE and system.spans.has(suggested):
+		var start=Vector2(suggested)*16+Vector2(8,0)
+		var end=Vector2(system.post_foot(suggested))*16+Vector2(8,16)
+		draw_dashed_line(start,end,Color("ffdf75"),1.6,3.0)
+	if not forecast.is_empty():
+		var tone=Color(["9fdda7","f6ce72","ff9852","ff6950"][forecast.level])
+		for p in forecast.cells:
+			if fog.distance_to_frontier(p)>1:continue
+			var pt=Vector2(p)*16
+			draw_rect(Rect2(pt,Vector2(16,2)),tone)
+		for anchor in forecast.anchors:
+			if fog.distance_to_frontier(anchor)<=1:draw_circle(Vector2(anchor)*16+Vector2(8,14),2.2,Color("95efc7"))
+		if forecast.level>0 and fog.distance_to_frontier(forecast.weak)<=1:
+			var center=Vector2(forecast.weak)*16+Vector2(8,-4)
+			draw_colored_polygon(PackedVector2Array([center+Vector2.UP*4,center+Vector2.RIGHT*3,center+Vector2.DOWN*4,center+Vector2.LEFT*3]),Color("fff095"))
+	for p in system.spans:
+		var info=system.spans[p]
+		if info.level==0 or system.get_warning_level(p)==0 or fog.distance_to_frontier(p)>1: continue
+		var t=fmod(elapsed*(.48+info.level*.42)+absf(sin(p.x*54+p.y)),1.0)
+		var pos=Vector2(p)*16+Vector2(3+absf(sin(p.x*7))*10,2+13*t*t)
+		draw_circle(pos,.4+.26*info.level,Color("daa673",1-t))
+		if info.level==3 and info.weak==p:
+			var left=system._deadlines.get(p,8.0)
+			if left<1.0:
+				for drop in system.fall_zone(info):
+					if game.world_grid.is_traversable(drop+Vector2i.DOWN):continue
+					var y=lerpf(float(p.y),float(drop.y),(1.0-left)*(1.0-left))
+					draw_rect(Rect2(Vector2(drop.x*16+3,y*16+2),Vector2(10,8)),Color("ac7146"))
+			var c=Vector2(p)*16+Vector2(8+sin(elapsed*33)*.7,8)
+			draw_colored_polygon(PackedVector2Array([c+Vector2(-5,4),c+Vector2(0,-5),c+Vector2(5,4)]),Color("ff784e"))
+			draw_line(c+Vector2(0,-2),c+Vector2(0,1),Color("311500"),1.0)
+			draw_circle(c+Vector2(0,2.5),.65,Color("311500"))
+
 	for entry in plan.draft+plan.queue+[plan.line(current(),stroke)]:
 		var tone=Color("f3b458") if entry.kind=="DIG" else Color("7bcde6") if entry.kind.is_valid_int() else Color("89ddab")
 		for p in entry.cells:

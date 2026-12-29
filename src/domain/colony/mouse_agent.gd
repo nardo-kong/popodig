@@ -79,6 +79,9 @@ var _path: Array[Vector2i] = []
 var _travel_target := Vector2i(-1, -1)
 var _action_kind := ACTION_NONE
 var _current_priority := 0.0
+var await_dispatch := false
+var last_dig := Vector2i(-100,-100)
+var continuity := 0.0
 var _current_dig_job
 var _current_general_job
 var _item_reservation_id := -1
@@ -132,7 +135,9 @@ func configure_environment(seal_system, stability_system = null) -> void:
 	_stability_system = stability_system
 
 
-func fixed_tick(delta_seconds: float) -> Dictionary:
+func fixed_tick(delta_seconds: float, coordinate := false) -> Dictionary:
+	await_dispatch = false
+	continuity = maxf(0.0, continuity - delta_seconds)
 	if delta_seconds <= 0.0:
 		return _tick_result(false, "INVALID_DELTA")
 	if _world == null or _path_service == null or _dig_system == null:
@@ -146,7 +151,7 @@ func fixed_tick(delta_seconds: float) -> Dictionary:
 		if not need_result.is_empty():
 			return need_result
 	if state == State.IDLE:
-		return _claim_work()
+		return _claim_work(coordinate)
 	if state == State.MOVING:
 		return _advance_movement(delta_seconds)
 	if state == State.HARVESTING:
@@ -155,7 +160,10 @@ func fixed_tick(delta_seconds: float) -> Dictionary:
 			_reset_action()
 		return _tick_result(outcome in ["HARVESTING", "HARVEST_COMPLETED"], outcome)
 	if state == State.DIGGING:
-		return _advance_digging(delta_seconds)
+		var outcome := _advance_digging(delta_seconds)
+		if coordinate and outcome.get("completed",false) and not danger_state and carried_item_count==0:
+			await_dispatch = true
+		return outcome
 	if state == State.HAULING:
 		return _advance_hauling(delta_seconds)
 	if state == State.EATING:
@@ -358,7 +366,7 @@ func _begin_resting() -> bool:
 	return false
 
 
-func _claim_work() -> Dictionary:
+func _claim_work(coordinate := false) -> Dictionary:
 	if carried_item_count > 0:
 		if _stash_carried_if_possible():
 			pass
@@ -389,9 +397,17 @@ func _claim_work() -> Dictionary:
 	var hungry_colony: bool = _harvest_system != null and _item_system.get_total_count(ItemSystemScript.FOOD) <= 1
 	if hungry_colony and _begin_harvest():
 		return _tick_result(true, "HARVEST_CLAIMED")
-	_current_dig_job = _dig_system.claim_next(mouse_id, current_cell)
+	if coordinate:
+		await_dispatch = true
+		return _tick_result(true, "NO_JOB")
+	return accept_dig(_dig_system.claim_next(mouse_id, current_cell))
+
+
+func accept_dig(job) -> Dictionary:
+	await_dispatch = false
+	_current_dig_job = job
 	if _current_dig_job == null:
-		if not hungry_colony and _begin_harvest():
+		if _begin_harvest():
 			return _tick_result(true, "HARVEST_CLAIMED")
 		return _tick_result(true, "NO_JOB")
 	current_job_id = "dig:%d" % _current_dig_job.job_id
@@ -415,6 +431,18 @@ func _begin_harvest() -> bool:
 	current_job_id = "harvest:%d" % _world.cell_to_index(target)
 	_current_priority = _dig_job_priority
 	return true
+
+
+func dig_eta(target: Vector2i) -> float:
+	var route = _path_service.find_path(current_cell, target)
+	if route.is_empty():
+		return INF
+	var seconds := 0.0
+	for i in range(1,route.size()):
+		seconds += 1.0 / (_move_cells_per_second * _path_service.speed_factor(route[i-1], route[i], carried_item_count > 0))
+	if state == State.DIGGING and _current_dig_job != null:
+		seconds += (_current_dig_job.required_work - _current_dig_job.completed_work) / _dig_work_per_second
+	return seconds
 
 
 func _advance_movement(delta_seconds: float) -> Dictionary:
@@ -451,6 +479,9 @@ func _advance_digging(delta_seconds: float) -> Dictionary:
 		_current_dig_job.job_id,
 		delta_seconds * _dig_work_per_second
 	)
+	if result.get("completed", false):
+		last_dig = _current_dig_job.cell
+		continuity = 1.0
 	if result.get("completed", false) or not result.get("ok", false):
 		_reset_action()
 	result["mouse_id"] = mouse_id
@@ -812,7 +843,7 @@ func _select_flee_target(requested: Vector2i) -> Vector2i:
 		for neighbor: Vector2i in _world.get_cardinal_neighbors(current_cell):
 			if _path_service.is_walkable(neighbor) and not _danger_cells.has(neighbor):
 				return neighbor
-	var distances: PackedInt32Array = _path_service.build_distance_field(current_cell, _danger_cells)
+	var distances: PackedInt32Array = _path_service.build_distance_field(current_cell, {} if _danger_cells.has(current_cell) else _danger_cells)
 	var best := Vector2i(-1, -1)
 	var best_distance := 2147483647
 	for index: int in range(distances.size()):

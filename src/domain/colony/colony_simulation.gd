@@ -149,6 +149,13 @@ func fixed_tick(delta_seconds: float) -> Array[Dictionary]:
 		_water_system.fixed_tick(delta_seconds)
 	if _stability_system != null:
 		_stability_system.fixed_tick(delta_seconds)
+		for worker in _mice:
+			if worker.danger_state or not _stability_system.impact_cells.has(worker.current_cell):
+				continue
+			# Allow rescuers to finish a prop until the final two seconds.
+			var source = _stability_system.impact_cells[worker.current_cell]
+			if _stability_system._deadlines.get(source,0.0)<=2.0:
+				worker.trigger_danger(_stability_system.impact_cells.keys())
 	if _gravity_dirty and _path_service.grounded:
 		_settle_unsupported()
 	if _path_service.grounded and _dig_system!=null:
@@ -163,9 +170,69 @@ func fixed_tick(delta_seconds: float) -> Array[Dictionary]:
 	_production_system.fixed_tick(delta_seconds)
 	_job_system.advance_time(delta_seconds)
 	for mouse: MouseAgent in _mice:
-		results.append(mouse.fixed_tick(delta_seconds))
+		results.append(mouse.fixed_tick(delta_seconds, _mice.size() > 1 and _dig_system.get_designated_count() > 0))
+	if _mice.size() > 1:
+		_dispatch_digs(results)
 	_recover_mice_that_finished_water_escape()
 	return results
+
+
+# Decide after all agents have finished urgent work and exposed new fronts.
+func _dispatch_digs(results: Array[Dictionary]) -> void:
+	var ready := []
+	var travelling := {}
+	var finishing := []
+	for m in _mice:
+		if m.await_dispatch:
+			ready.append(m)
+		elif m._current_dig_job != null and not m.danger_state:
+			if m.state == MouseAgent.State.MOVING and m._current_dig_job.completed_work == 0:
+				travelling[m._current_dig_job.job_id] = m
+			elif m.state == MouseAgent.State.DIGGING:
+				finishing.append(m)
+	if ready.is_empty():
+		return
+	var bids := []
+	for m in ready:
+		for job in _dig_system.derive_frontier_jobs(m.current_cell, true):
+			var owner = travelling.get(job.job_id)
+			if job.state != DigJob.State.QUEUED and owner == null:
+				continue
+			var eta: float = m.dig_eta(job.work_cell)
+			if owner != null and eta + 1.0 >= owner.dig_eta(owner._current_dig_job.work_cell):
+				continue
+			var wait := false
+			for other in finishing:
+				if other._current_dig_job.cell.distance_squared_to(job.cell) == 1 and other.dig_eta(job.work_cell) < eta:
+					wait = true
+					break
+			if wait:
+				continue
+			if m.continuity > 0 and m.last_dig.distance_squared_to(job.cell) == 1:
+				eta -= 0.35
+			bids.append({"mouse":m,"job":job,"eta":eta,"owner":owner})
+	bids.sort_custom(func(a,b):
+		if a.job.priority != b.job.priority: return a.job.priority > b.job.priority
+		if a.eta != b.eta: return a.eta < b.eta
+		if a.mouse.mouse_id != b.mouse.mouse_id: return a.mouse.mouse_id < b.mouse.mouse_id
+		return a.job.job_id < b.job.job_id)
+	var assigned := {}
+	for bid in bids:
+		if not bid.mouse.await_dispatch or assigned.has(bid.job.job_id):
+			continue
+		if bid.owner != null:
+			bid.owner._interrupt_current(false)
+		assigned[bid.job.job_id] = true
+		var index := _mice.find(bid.mouse)
+		var claim = bid.mouse.accept_dig(_dig_system.reserve_candidate(bid.mouse.mouse_id, bid.job))
+		if not results[index].get("completed",false):
+			results[index] = claim
+	for m in ready:
+		if m.await_dispatch:
+			if results[_mice.find(m)].get("completed",false):
+				m.await_dispatch = false
+			else:
+				results[_mice.find(m)] = m.accept_dig(null)
 
 
 # Evaluate only known surfaces and active routes. No changes to the live grid.
@@ -451,10 +518,11 @@ func _enqueue_reinforce_jobs() -> void:
 			continue
 		var candidates: Array[Dictionary] = []
 		for pile: ItemPile in _item_system.get_piles():
-			if pile.item_type != ItemSystemScript.GENERAL_MATERIAL or pile.available_count() < int(request.material_required):
+			if pile.item_type != request.material_type or pile.available_count() < int(request.material_required):
 				continue
-			for work_cell: Vector2i in _world.get_cardinal_neighbors(reinforce_cell):
-				if not _path_service.is_walkable(work_cell) or work_cell == reinforce_cell:
+			var foot: Vector2i = _stability_system.post_foot(reinforce_cell)
+			for work_cell: Vector2i in [foot,foot+Vector2i.LEFT,foot+Vector2i.RIGHT]:
+				if not _path_service.is_walkable(work_cell):
 					continue
 				var route: Array[Vector2i] = _path_service.find_path(pile.cell, work_cell)
 				if route.is_empty():

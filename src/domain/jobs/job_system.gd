@@ -166,7 +166,7 @@ func enqueue_reinforce(source_pile_id: int, work_cell: Vector2i, reinforce_cell:
 	if _item_system == null or count <= 0:
 		return null
 	var source_pile: ItemPile = _item_system.get_pile(source_pile_id)
-	if source_pile == null or source_pile.item_type != ItemSystemScript.GENERAL_MATERIAL:
+	if source_pile == null or source_pile.item_type not in ["GENERAL_MATERIAL","STONE","METAL"]:
 		return null
 	if _committed_source_count(source_pile_id) + count > source_pile.count:
 		return null
@@ -178,7 +178,7 @@ func enqueue_reinforce(source_pile_id: int, work_cell: Vector2i, reinforce_cell:
 	job.source_pile_id = source_pile_id
 	job.target_cell = work_cell
 	job.action_cell = reinforce_cell
-	job.item_type = ItemSystemScript.GENERAL_MATERIAL
+	job.item_type = source_pile.item_type
 	job.item_count = count
 	_jobs[job.job_id] = job
 	job_changed.emit(job.job_id, job.state)

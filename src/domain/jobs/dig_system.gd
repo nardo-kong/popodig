@@ -140,7 +140,7 @@ func cancel(cell_values: Array) -> Dictionary:
 	return _cancel_result(ok, reason, cancelled, downstream, rejected)
 
 
-func derive_frontier_jobs(worker_cell: Vector2i) -> Array[DigJob]:
+func derive_frontier_jobs(worker_cell: Vector2i, include_reserved := false) -> Array[DigJob]:
 	var candidates: Array[DigJob] = []
 	if _world == null or _path_service == null or not _path_service.is_walkable(worker_cell):
 		return candidates
@@ -149,7 +149,7 @@ func derive_frontier_jobs(worker_cell: Vector2i) -> Array[DigJob]:
 		var job: DigJob = _jobs_by_cell[cell]
 		if _capability_filter.is_valid() and not bool(_capability_filter.call(cell)):
 			continue
-		if job.state != DigJobScript.State.QUEUED:
+		if job.state != DigJobScript.State.QUEUED and not (include_reserved and job.state == DigJobScript.State.RESERVED):
 			continue
 		var work_result := _find_best_work_cell(cell, distances)
 		if not work_result.found:
@@ -184,12 +184,18 @@ func claim_next(worker_id: String, worker_cell: Vector2i):
 	var candidates := derive_frontier_jobs(worker_cell)
 	if candidates.is_empty():
 		return null
-	var selected: DigJob = _jobs_by_id.get(candidates[0].job_id)
+	return reserve_candidate(worker_id, candidates[0])
+
+
+func reserve_candidate(worker_id: String, candidate: DigJob):
+	if _worker_job_ids.has(worker_id):
+		return null
+	var selected: DigJob = _jobs_by_id.get(candidate.job_id)
 	if selected == null or selected.state != DigJobScript.State.QUEUED:
 		return null
 	selected.state = DigJobScript.State.RESERVED
 	selected.worker_id = worker_id
-	selected.work_cell = candidates[0].work_cell
+	selected.work_cell = candidate.work_cell
 	_worker_job_ids[worker_id] = selected.job_id
 	_world.set_dig_state(selected.cell, CellDataScript.DigState.ACTIVE)
 	job_changed.emit(selected.job_id, selected.state)
