@@ -2,7 +2,7 @@ class_name MouseView
 extends Node2D
 
 const MouseMasterTexture := preload("res://assets/art/production/entities/mouse_master_idle_01.png")
-const MASTER_HEIGHT_UNITS := 18.0
+const MASTER_HEIGHT_UNITS := 23.0
 
 # Phase 11 mouse animation set (docs/art/12_ART_BIBLE.md §10): the production
 # master sprite is the body; every state animates it code-side (bob, squash,
@@ -15,6 +15,7 @@ const EAR_COLOR := Color("d9aa9a")
 const EYE_COLOR := Color("1e1714")
 const TOOL_COLOR := Color("e0c28d")
 
+static var poses={}
 static var master_default := true
 static var animations_enabled := true
 
@@ -27,6 +28,7 @@ var _facing := -1.0
 
 
 func configure(agent, logical_cell_size: int, palette_index: int = 0) -> void:
+	texture_filter=CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	mouse_agent = agent
 	cell_size = logical_cell_size
 	_palette_index = palette_index
@@ -85,6 +87,13 @@ func _draw() -> void:
 	var lean := 0.0
 	if animations_enabled and working:
 		lean = 0.12 * _facing
+	if not poses.is_empty() and (resting or eating or (carrying and mouse_agent.carried_item_type=="FOOD")):
+		var tex=poses["mice2" if resting else "mice0"]
+		var size=tex.get_size()*(18.0 if resting else 13.0)/tex.get_width()
+		draw_set_transform(Vector2.ZERO,0,Vector2(-_facing,1))
+		draw_texture_rect(tex,Rect2(Vector2(-size.x/2, (2.0 if resting else 8.0)-size.y+bob),size),false)
+		draw_set_transform(Vector2.ZERO,0,Vector2.ONE)
+		return
 	if _use_master and MouseMasterTexture != null:
 		_draw_master_body(bob, lean, resting)
 	else:
@@ -101,7 +110,7 @@ func _draw_master_body(bob: float, lean: float, resting: bool) -> void:
 	var body_scale := Vector2(1.12, 0.82) if (resting and animations_enabled) else Vector2.ONE
 	size = Vector2(size.x * body_scale.x, size.y * body_scale.y)
 	# Feet anchored near the cell floor like the placeholder body.
-	var origin := Vector2(-size.x * 0.5, 7.0 - size.y + bob)
+	var origin := Vector2(-size.x * 0.5, 10.0 - size.y + bob)
 	draw_set_transform(Vector2.ZERO, lean, Vector2(_facing, 1.0))
 	draw_texture_rect(MouseMasterTexture, Rect2(origin, size), false)
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)

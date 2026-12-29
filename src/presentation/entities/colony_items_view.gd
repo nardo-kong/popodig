@@ -36,6 +36,7 @@ func _draw() -> void:
 
 
 func _draw_pile(pile) -> void:
+	if item_system._world.get_zone_id(pile.cell)>0 and pile.item_type in ["FOOD","GENERAL_MATERIAL"]:return
 	var center := (Vector2(pile.cell) + Vector2(0.5, 0.5)) * cell_size
 	var id := String(pile.item_type)
 	if id == "SOIL":

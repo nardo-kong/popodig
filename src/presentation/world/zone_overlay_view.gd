@@ -9,11 +9,13 @@ var _preview_width := 1
 var zone_system
 var _collection_count := 0
 var cell_size := 16
+var artwork={}
 var editing := false
 var selected_zone_type := ZoneScript.Type.SLEEPING
 
 
 func configure(system, logical_cell_size: int) -> void:
+	texture_filter=CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	zone_system = system
 	cell_size = logical_cell_size
 	if not zone_system.zones_changed.is_connected(_on_zones_changed):
@@ -73,6 +75,13 @@ func _draw() -> void:
 
 
 func _draw_dressing(zone: Zone) -> void:
+	if zone.is_unit and not artwork.is_empty():
+		var tex=artwork["home"+str(zone.zone_type)]
+		var width=[28.0,21.0,14.0,31.0][zone.zone_type]
+		var size=tex.get_size()*width/tex.get_width()
+		var point=Vector2(zone.identity_anchor*16)+Vector2(16 if zone.zone_type==3 else 8,16)
+		draw_texture_rect(tex,Rect2(point-Vector2(width/2,size.y),size),false)
+		return
 	var color := _zone_color(zone.zone_type)
 	for anchor: Vector2i in zone.dressing_anchors:
 		var center := (Vector2(anchor) + Vector2(0.5, 0.5)) * cell_size

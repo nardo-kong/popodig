@@ -173,6 +173,7 @@ var _stroke_reinforce_cells := 0
 
 static var _debug_seed_override_set := false
 static var _debug_seed_override := 0
+var workshop
 static var _pending_load_path := ""
 
 
@@ -188,12 +189,20 @@ func _ready() -> void:
 	var digging_balance: Dictionary = balance_config.get("digging", {})
 	var seed_value := _debug_seed_override if _debug_seed_override_set else int(worldgen_config.get("default_seed", 137042))
 	var main_entry := get_tree().current_scene == self or bool(get_meta("show_start_menu", false))
+	var cave_mode := _has_user_argument("--resume-cave") or _has_user_argument("--warm-cave")
+	if cave_mode and SaveServiceScript.verification_directory.is_empty():
+		SaveServiceScript.verification_directory = OS.get_user_data_dir().get_base_dir().path_join("Dig Down · 暖燈洞穴/saves")
+	world_camera.max_zoom = 8.0
+	if _pending_load_path.is_empty() and _has_user_argument("--resume-cave"):
+		var autosave = SaveServiceScript.get_save_directory().path_join("autosave.json")
+		if FileAccess.file_exists(autosave):
+			_pending_load_path = autosave
 	if not _pending_load_path.is_empty():
 		_loaded_start_document = SaveServiceScript.load_game(_pending_load_path)
 		if bool(_loaded_start_document.get("ok", false)):
 			seed_value = int(_loaded_start_document.data.header.seed)
 	elif main_entry:
-		seed_value = int(Time.get_unix_time_from_system() * 1000000) % 2147483647
+		seed_value = 137042 if cave_mode else int(Time.get_unix_time_from_system() * 1000000) % 2147483647
 	_current_seed = seed_value
 	worldgen_result = StructuredWorldGeneratorScript.new().generate_result(worldgen_config, seed_value)
 	world_grid = worldgen_result.world
@@ -316,6 +325,10 @@ func _ready() -> void:
 				GameLog.failure("SAVE", "Loaded save could not be applied: %s" % String(apply_result.error))
 		else:
 			GameLog.failure("SAVE", "Save could not be loaded: %s" % String(load_result.error))
+	if not _loaded_from_save and _has_user_argument("--resume-cave") and not _loaded_start_document.is_empty():
+		_session_started = false
+		get_tree().quit(1)
+		return
 	if not _loaded_from_save:
 		_seed_initial_supplies()
 	var mice: Array = colony_simulation.get_mice()
@@ -420,8 +433,15 @@ func _ready() -> void:
 			_setup_qa_stability_demo(phase8_demo)
 	_update_hud()
 	GameLog.info("WORLDGEN", "Phase 7 water-enabled world generated seed=%d content_hash=%d features=%d repairs=%d mice=%d" % [seed_value, worldgen_result.get_content_hash(), worldgen_result.feature_registry.count(), world_grid.metadata.repairs.size(), mice.size()])
-	if main_entry and not _loaded_from_save:
+	var demo = preload("res://cave.gd").new()
+	add_child(demo)
+	demo.setup(self, cave_mode)
+	if main_entry and not cave_mode and not _loaded_from_save:
 		_show_start()
+	workshop = preload("res://workshop.gd").new()
+	get_node("UI/Root").add_child(workshop)
+	workshop.configure(self)
+	_reveal_connected_caves()
 	get_tree().auto_accept_quit = false
 	if _has_user_argument("--verify-playtest"):
 		_verify_playtest.call_deferred()
@@ -456,8 +476,8 @@ func _process(delta: float) -> void:
 		ticks += 1
 	_feedback_seconds_remaining = maxf(0.0, _feedback_seconds_remaining - delta)
 	_refresh_hovered_cell()
-	_update_hover_tip(delta)
 	_update_cursor()
+	_update_hover_tip(delta)
 	_update_hud()
 	_update_inspector()
 	if _notifications_dirty:
@@ -473,6 +493,7 @@ func _process(delta: float) -> void:
 func _on_world_cell_changed(cell_coord: Vector2i, change_flags: int) -> void:
 	if (change_flags & world_grid.CHANGE_TERRAIN) != 0 and world_grid.is_traversable(cell_coord):
 		_tutorial_flags["designated"] = true
+		_reveal_connected_caves()
 
 
 ## Phase 10: full-document persistence (docs/tech/15). World mutated state is
@@ -851,6 +872,11 @@ func _push_notification(category: String, text: String, focus_cell: Vector2i, co
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if workshop != null and workshop.visible:
+		if event is InputEventKey and event.pressed and event.keycode==KEY_ESCAPE:
+			workshop.dismiss()
+		get_viewport().set_input_as_handled()
+		return
 	if world_grid == null:
 		return
 	# F9's reload_current_scene removes this instance from the tree while
@@ -1045,7 +1071,12 @@ func _handle_dig_input(event: InputEvent) -> bool:
 			if mouse_event.pressed:
 				if Input.is_key_pressed(KEY_SPACE):
 					return false
-				_begin_paint(PaintAction.DESIGNATE, _viewport_position_to_cell(mouse_event.position))
+				var clicked = _viewport_position_to_cell(mouse_event.position)
+				var shop = _workshop_at(clicked)
+				if shop != null and _paint_action == PaintAction.NONE:
+					workshop.open(shop.zone_id)
+					return true
+				_begin_paint(PaintAction.DESIGNATE, clicked)
 				return true
 			if _paint_action == PaintAction.DESIGNATE:
 				if not _build_cells.is_empty():
@@ -1054,6 +1085,10 @@ func _handle_dig_input(event: InputEvent) -> bool:
 				elif not _risk_cells.is_empty():
 					_confirm_removal(_risk_cells.duplicate(), false)
 				elif _is_zone_tool() and not _zone_selection.is_empty():
+					if _current_tool==Tool.FOOD_FORAGE and _zone_selection.size()==1:
+						var foot=_zone_selection[0] as Vector2i
+						if root_feature_system.harvest_root_at(foot)<0:foot+=Vector2i.DOWN
+						if root_feature_system.harvest_root_at(foot)>=0:_zone_selection.assign([foot,foot+Vector2i.UP])
 					_open_zone_plan(_zone_selection.duplicate())
 				_end_paint()
 				return true
@@ -1303,13 +1338,19 @@ func _refresh_hovered_cell() -> void:
 
 
 func _update_cursor() -> void:
+	if workshop != null and workshop.visible:
+		dig_cursor_view.hide()
+		return
+	if _current_tool==Tool.DIG and (_paint_action==PaintAction.NONE and world_grid.is_traversable(_mouse_cell()) or not _has_pointer_event):
+		dig_cursor_view.visible=false
+		return
 	var cell_coord := _mouse_cell()
 	if not world_grid.is_in_bounds(cell_coord):
 		dig_cursor_view.set_cursor(cell_coord, false, false, false)
 		return
 	if _current_tool == Tool.DIG and _paint_action == PaintAction.NONE and _hover_info != null:
 		var info: Dictionary = _hover_info.inspect(cell_coord, Localization.current())
-		if str(info.get("kind", "")) in ["resource", "root"]:
+		if str(info.get("kind", "")) in ["resource", "root"] and not world_grid.is_solid(cell_coord):
 			dig_cursor_view.set_cursor(cell_coord, false, false, false)
 			return
 	var cancel_mode := _paint_action == PaintAction.CANCEL
@@ -1406,8 +1447,8 @@ func _update_hud() -> void:
 
 
 func _player_inspector_text(cell) -> String:
-	var info: Dictionary = _hover_info.inspect(_selected_cell, Localization.current()) if _hover_info != null else {}
-	if not info.is_empty() and str(info.kind) in ["resource", "root", "clue", "root_clue", "unknown"]:
+	var info: Dictionary = _tool_tip(_selected_cell) if _hover_info != null else {}
+	if not info.is_empty() and str(info.kind) in ["resource", "root", "clue", "root_clue", "unknown","ground"]:
 		return str(info.title) + "\n" + str(info.body) + "\n" + str(info.action)
 	var lines: Array[String] = []
 	if cell.is_exterior():
@@ -2769,7 +2810,7 @@ func _verify_playtest() -> void:
 
 
 func _sync_camera_input() -> void:
-	world_camera.input_blocked = _settings_open or _book_open or _help_open or _guide_open or (_start_view != null and _start_view.visible)
+	world_camera.input_blocked = (workshop != null and workshop.visible) or _settings_open or _book_open or _help_open or _guide_open or (_start_view != null and _start_view.visible)
 
 
 func _toggle_resource_guide() -> void:
@@ -2793,9 +2834,9 @@ func _update_hover_tip(delta: float) -> void:
 	if _hover_view == null or _hover_info == null:
 		return
 	var on_ui := get_viewport().gui_get_hovered_control() != null
-	var allowed: bool = _has_pointer_event and get_viewport().get_visible_rect().has_point(_pointer_position) and not on_ui and not _help_open and not _guide_open and not _settings_open and not _book_open and not (_start_view != null and _start_view.visible)
+	var allowed: bool = (workshop == null or not workshop.visible) and _has_pointer_event and get_viewport().get_visible_rect().has_point(_pointer_position) and not on_ui and not _help_open and not _guide_open and not _settings_open and not _book_open and not (_start_view != null and _start_view.visible)
 	var cell := _mouse_cell()
-	var info: Dictionary = _hover_info.inspect(cell, Localization.current()) if allowed else {}
+	var info: Dictionary = _tool_tip(cell) if allowed else {}
 	if _root_landmarks != null:
 		var show_positions: bool = info.get("kind", "") == "root" and _paint_action == PaintAction.NONE and not is_instance_valid(_zone_dialog)
 		_root_landmarks.highlight_root(world_grid.get_feature_id(cell) if show_positions else -1)
@@ -2933,3 +2974,101 @@ func _confirm_removal(cells: Array[Vector2i], deck: bool) -> void:
 	)
 	add_child(dialog)
 	_place_plan_dialog(dialog, cells[0])
+
+func _tool_tip(cell: Vector2i) -> Dictionary:
+	var zh := Localization.current().begins_with("zh")
+	var info: Dictionary = _hover_info.inspect(cell, Localization.current())
+	if info.is_empty() or info.kind == "unknown":
+		return info
+	var shop = _workshop_at(cell)
+	if shop != null and _paint_action == PaintAction.NONE:
+		var state = colony_simulation.get_production_system().status(shop.zone_id)
+		return {"kind":"zone","title":"工坊 · 生產管理","body":_development_view._status_text(state),"action":"左鍵開啟工坊，選擇配方和查看進度。"}
+	var solid: bool = world_grid.is_solid(cell)
+	if _current_tool != Tool.DIG or _paint_action == PaintAction.CANCEL:
+		if dig_cursor_view.visible and not dig_cursor_view.valid:
+			info.body = _tool_name() + (" · 此處不可操作" if zh else " · unavailable here")
+			if _paint_action == PaintAction.CANCEL:
+				info.action = _hover_feedback
+			elif solid and _current_tool in [Tool.SOIL, Tool.PLATFORM]:
+				info.body = _tool_name() + ("需要空位，這格已有實體。" if zh else " requires open space.")
+				info.action = "按 1 切換挖掘，查看開挖條件。" if zh else "Press 1 to inspect digging requirements."
+			elif solid and _is_zone_tool():
+				info.action = "按 1 先挖空，再選有承托的兩格高空間。" if zh else "Press 1 to clear two cells above a floor."
+			else:
+				info.action = _hover_feedback
+		elif info.kind == "ground":
+			info.action = _hover_feedback
+		return info
+	if not solid:
+		return info
+	var result: Dictionary = dig_system.inspect_designation(cell)
+	var reason: String = result.reason_code
+	if world_grid.is_protected(cell):
+		reason = "PROTECTED_FEATURE"
+	var text := ""
+	match reason:
+		"ABILITY_REQUIRED":
+			var rock: bool = world_grid.get_material(cell) == CellData.TerrainMaterial.STONE
+			text = ("需加固工具 · 4 建材和 2 金屬" if rock else "需深掘工具 · 8 石材和 4 金屬") if zh else ("Reinforced · 4 materials + 2 metal" if rock else "Deep · 8 stone + 4 metal")
+			text += "\n按 V 在工坊煉金屬，再升級鼠群工具。" if zh else "\nV · Refine metal and upgrade colony tools."
+		"NOT_CONNECTED_TO_EXCAVATED":
+			if world_grid.is_traversable(cell + Vector2i.DOWN):
+				text = "下方沒有可到達的工作位。沿側牆爬高，或按 9 搭平台，站到目標正下方 1 格。" if zh else "Climb a side wall or build a platform (9) one cell below."
+			else:
+				text = "沒有可到達的相鄰工作位。從已挖通處沿上下左右逐格挖近，不能斜挖。" if zh else "Dig from an accessible edge, one cardinal step at a time."
+		"PROTECTED_FEATURE":
+			text = "受保護地形，不能挖掘。請繞道。" if zh else "Protected terrain. Dig around it."
+		"ALREADY_DESIGNATED":
+			text = "已排入挖掘，右鍵可取消。" if zh else "Already queued. Right-click to cancel."
+		"OK":
+			text = "左鍵標記挖掘。鼠鼠可貼牆攀爬，每次挖上下左右相鄰 1 格。" if zh else "Click to dig. Mice climb walls and dig one cardinal step."
+		_:
+			text = _reason_text(reason)
+	if info.kind == "ground":
+		info.body = ("可以挖掘" if result.ok else "目前不可挖掘") if zh else ("Can dig" if result.ok else "Cannot dig now")
+		if reason=="ALREADY_DESIGNATED":info.body="已標記" if zh else "Queued"
+	if info.kind != "root" or not result.ok:
+		info.action = text
+	return info
+
+func _workshop_at(cell: Vector2i):
+	if not world_grid.is_traversable(cell):
+		return null
+	var zones = colony_simulation.get_zone_system()
+	for pos in [cell,cell+Vector2i.DOWN]:
+		var z=zones.get_zone_at(pos)
+		if z != null and z.zone_type == Zone.Type.PRODUCTION and (pos==cell or z.is_unit):
+			return z
+	return null
+
+# Reveal natural voids through open passages only. Avoid triggering unrelated landmarks.
+func _reveal_connected_caves():
+	var registry = worldgen_result.feature_registry
+	var pending := {}
+	for f in registry.get_features("natural_cavity"):
+		if f.hidden:
+			for cell in f.cells:
+				if not pending.has(cell):pending[cell]=[]
+				pending[cell].append(f)
+	if pending.is_empty():return
+	var start: Vector2i = world_grid.metadata.start_cell
+	if not world_grid.is_traversable(start):return
+	var queue: Array[Vector2i] = [start]
+	var seen := {}
+	seen[start]=true
+	var index := 0
+	var changed := false
+	while index < queue.size():
+		var p := queue[index]
+		index+=1
+		if pending.has(p):
+			for f in pending[p]:
+				f.hidden=false
+				changed=true
+		for q in world_grid.get_cardinal_neighbors(p):
+			if not seen.has(q) and world_grid.is_traversable(q):
+				seen[q]=true
+				queue.append(q)
+	if changed:
+		world_view.get_node("FogOfWar").mark_stale()

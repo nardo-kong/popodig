@@ -91,7 +91,13 @@ func inspect(cell: Vector2i, locale: String = "zh") -> Dictionary:
 					body = "此處已無法採集。請檢查根系儲量、承托和積水。" if zh else "Unavailable. Check the roots, floor and water."
 			return _entry("zone", str(words[0 if zh else 1]), body, "可用右鍵清除區域，重新安排位置。" if zh else "Use right-click to erase the zone and change the layout.")
 		return _entry("space", "已挖開的空間" if zh else "Open space", "這裡可以規劃生活與工作區。" if zh else "Plan living and working areas here.", "2 睡眠 · 3 倉儲 · 4 覓食 · 7 工坊" if zh else "2 Sleep · 3 Store · 4 Forage · 7 Workshop")
-	return _entry("ground", "土壁" if zh else "Underground wall", "還未挖開的地形。" if zh else "Ground that has not been excavated.", "選挖掘（1），由可到達的邊緣左鍵拖曳。" if zh else "Select Dig (1) and drag from a reachable edge.")
+	var mat: int = _world.get_material(cell)
+	if feature != null and feature.hidden and feature.type_id in ["root_cluster", "water_reservoir"]:
+		mat = [1,2,4,4][clampi(_world.get_stratum_id(cell),0,3)]
+	var names := ["地表外", "泥土", "濕黏土", "鬆土", "岩石", "基岩", "根土"] if zh else ["Exterior", "Soil", "Damp clay", "Loose soil", "Rock", "Bedrock", "Root soil"]
+	var terrain_title: String = names[mat]
+	if mat == 2 and _world.get_stratum_id(cell)>=2:terrain_title="深層黏土" if zh else "Deep clay"
+	return _entry("ground", terrain_title, "未挖開的地層" if zh else "Solid terrain", "按 1 查看挖掘條件。" if zh else "Press 1 to inspect.", "STONE" if mat in [4,5] else "SOIL")
 
 
 func _entry(kind: String, title: String, body: String, action: String, icon: String = "") -> Dictionary:
