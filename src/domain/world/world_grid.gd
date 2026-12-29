@@ -42,6 +42,7 @@ var _root_signal := PackedByteArray()
 var _zone_ids := PackedInt32Array()
 var _cell_flags := PackedByteArray()
 var _chunks: Dictionary = {}
+var transit := {}
 var _platforms: Dictionary = {}
 var _backfill: Dictionary = {}
 const BRIDGE_SPAN := 6
@@ -210,7 +211,7 @@ func is_backfill(cell: Vector2i) -> bool:
 
 func backfill(cell: Vector2i) -> bool:
 	var index := cell_to_index(cell)
-	if not is_traversable(cell) or has_platform(cell) or is_protected(cell) or not is_solid(cell + Vector2i.DOWN):
+	if not is_traversable(cell) or has_platform(cell) or transit.has(cell) or is_protected(cell) or not is_solid(cell + Vector2i.DOWN):
 		return false
 	if get_water_units(cell) > 0 or get_zone_id(cell) >= 0 or get_zone_id(cell + Vector2i.DOWN) >= 0:
 		return false
@@ -317,6 +318,7 @@ func set_excavated(cell_coord: Vector2i, value: bool, allow_protected: bool = fa
 	_excavated[index] = encoded
 	if not value:
 		_platforms.erase(cell_coord)
+		transit.erase(cell_coord)
 	else:
 		_backfill.erase(cell_coord)
 	if value:
@@ -768,6 +770,8 @@ func to_save_data() -> Dictionary:
 			"feature_ids": _encode_rle_int(_feature_ids),
 		},
 		"dig_progress": _encode_sparse_float(_dig_progress),
+		"ladders": transit.keys().filter(func(p):return transit[p]=="LADDER").map(cell_to_index),
+		"lifts": transit.keys().filter(func(p):return transit[p]=="LIFT").map(cell_to_index),
 		"platforms": _platforms.keys().map(cell_to_index),
 		"backfill": _backfill.keys().map(cell_to_index),
 	}
@@ -788,7 +792,7 @@ func apply_save_data(data: Dictionary) -> Dictionary:
 	var feature_result := _decode_rle_int(rle.get("feature_ids", []), width * height)
 	if not feature_result.ok:
 		return feature_result
-	var structures := {"platforms": {}, "backfill": {}}
+	var structures := {"platforms": {}, "backfill": {}, "ladders": {}, "lifts": {}}
 	for key: String in structures:
 		if data.get(key, []) is not Array:
 			return {"ok": false, "error": "invalid structure list"}
@@ -797,9 +801,16 @@ func apply_save_data(data: Dictionary) -> Dictionary:
 				return {"ok": false, "error": "invalid structure cell"}
 			var index := int(raw)
 			var cell := index_to_cell(index)
-			if structures[key].has(cell) or (decoded.excavated[index] == 1) != (key == "platforms"):
+			if structures[key].has(cell) or (decoded.excavated[index] == 1) != (key != "backfill"):
 				return {"ok": false, "error": "structure conflicts with terrain"}
 			structures[key][cell] = true
+	var restored := {}
+	for key in ["ladders","lifts"]:
+		for p in structures[key]:
+			if restored.has(p) or structures.platforms.has(p):
+				return {"ok":false,"error":"overlapping transport"}
+			restored[p] = "LADDER" if key=="ladders" else "LIFT"
+	transit=restored
 	_platforms = structures.platforms
 	_backfill = structures.backfill
 	_terrain = decoded.terrain
@@ -917,3 +928,23 @@ func _decode_sparse_float(encoded: Array, target: PackedFloat32Array) -> Diction
 			return {"ok": false, "error": "sparse float index out of range", "values": values}
 		values[index] = float(entry[1])
 	return {"ok": true, "error": "", "values": values}
+
+func set_transit(p: Vector2i, kind: String) -> bool:
+	if kind.is_empty():
+		if not transit.erase(p):return false
+	else:
+		if kind not in ["LADDER","LIFT"] or not is_traversable(p) or transit.has(p) or has_platform(p):return false
+		transit[p]=kind
+	_mark_cell_changed(p,CHANGE_TERRAIN|CHANGE_PATHING)
+	return true
+
+# Isolated terrain for route previews. Never attach live listeners to this grid.
+func forecast_copy():
+	var copy = get_script().new(width,height,chunk_size)
+	copy.metadata = metadata.duplicate()
+	for key in ["_terrain","_excavated","_cell_flags","_feature_ids","_water_units","_zone_ids","_dig_state"]:
+		copy.set(key,get(key).duplicate())
+	copy._platforms=_platforms.duplicate()
+	copy._backfill=_backfill.duplicate()
+	copy.transit=transit.duplicate()
+	return copy

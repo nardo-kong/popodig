@@ -151,6 +151,10 @@ func fixed_tick(delta_seconds: float) -> Array[Dictionary]:
 		_stability_system.fixed_tick(delta_seconds)
 	if _gravity_dirty and _path_service.grounded:
 		_settle_unsupported()
+	if _path_service.grounded and _dig_system!=null:
+		_dig_system.rescue_origins.clear()
+		for worker in _mice:
+			if not _is_reachable_from_colony(worker.current_cell):_dig_system.rescue_origins.append(worker.current_cell)
 	_synchronize_zone_state()
 	if _discovery_system != null:
 		_discovery_system.fixed_tick(delta_seconds)
@@ -506,7 +510,7 @@ func _enqueue_seal_jobs() -> void:
 			if pile.item_type != request.material_type or pile.available_count() < int(request.material_required):
 				continue
 			var work_sites: Array[Vector2i] = _world.get_cardinal_neighbors(seal_cell)
-			if request.get("kind", "") == "PLATFORM":
+			if request.get("kind", "") in ["PLATFORM","LADDER","LIFT"]:
 				work_sites.append(seal_cell)
 			for work_cell: Vector2i in work_sites:
 				if not _path_service.is_walkable(work_cell):

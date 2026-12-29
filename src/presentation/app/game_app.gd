@@ -174,6 +174,7 @@ var _stroke_reinforce_cells := 0
 static var _debug_seed_override_set := false
 static var _debug_seed_override := 0
 var workshop
+var planner
 static var _pending_load_path := ""
 
 
@@ -441,6 +442,10 @@ func _ready() -> void:
 	workshop = preload("res://workshop.gd").new()
 	get_node("UI/Root").add_child(workshop)
 	workshop.configure(self)
+	planner=preload("res://src/presentation/world/route_planner.gd").new()
+	add_child(planner)
+	planner.setup(self)
+	if _loaded_from_save:planner.plan.load_queue(_loaded_start_document.data.get("build_queue",[]))
 	_reveal_connected_caves()
 	get_tree().auto_accept_quit = false
 	if _has_user_argument("--verify-playtest"):
@@ -451,6 +456,7 @@ func _process(delta: float) -> void:
 	if world_grid == null or colony_simulation == null:
 		return
 	_now_seconds += delta
+	if planner!=null and planner.active:_paused=true
 	if not _paused:
 		_active_seconds += delta
 		_simulation_accumulator = minf(_simulation_accumulator + time_control.simulation_delta(delta), 0.4 * time_control.speed)
@@ -527,6 +533,7 @@ func _build_save_document() -> Dictionary:
 		document["water"] = water_system.to_save_data()
 	if stability != null:
 		document["stability"] = stability.to_save_data()
+	if planner!=null:document["build_queue"]=planner.plan.save_queue()
 	return document
 
 
@@ -558,6 +565,8 @@ func _restore_document(document: Dictionary) -> Dictionary:
 	# rebuild it before any system consumes restored state (mice may only be
 	# placed on restored walkable cells).
 	path_service.configure(world_grid, AppConfig.get_document("balance"))
+	if not document.world.has("ladders") and document.get("colony") is Dictionary:
+		path_service.preserve_legacy_routes(document.colony)
 	var feature_result: Dictionary = worldgen_result.feature_registry.apply_save_data(document.get("features", {}))
 	if not bool(feature_result.ok):
 		return feature_result
@@ -872,6 +881,9 @@ func _push_notification(category: String, text: String, focus_cell: Vector2i, co
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if planner!=null and not world_camera.input_blocked and not is_instance_valid(_zone_dialog) and planner.handle(event):
+		get_viewport().set_input_as_handled()
+		return
 	if workshop != null and workshop.visible:
 		if event is InputEventKey and event.pressed and event.keycode==KEY_ESCAPE:
 			workshop.dismiss()
@@ -1031,6 +1043,7 @@ func _handle_tool_shortcut(event: InputEvent) -> bool:
 
 
 func _set_tool(tool: int) -> void:
+	if planner!=null:planner.mode=""
 	_current_tool = clampi(tool, Tool.DIG, Tool.PLATFORM)
 	_end_paint()
 	if _audio_director != null:
@@ -2945,6 +2958,11 @@ func _confirm_removal(cells: Array[Vector2i], deck: bool) -> void:
 	var dialog := ConfirmationDialog.new()
 	dialog.name = "SupportWarning"
 	dialog.title = ("拆除平台" if zh else "Remove platform") if deck else ("挖掘前確認" if zh else "Review excavation")
+	var transit: String = world_grid.transit.get(cells[0], "") if deck else ""
+	if transit == "LIFT":
+		dialog.title = "拆除升降機" if zh else "Remove lift"
+	elif transit == "LADDER":
+		dialog.title = "拆除木梯" if zh else "Remove ladder"
 	var lines: Array[String] = []
 	for kind: String in ["SLEEPING", "STORAGE", "FOOD_FORAGE", "PRODUCTION"]:
 		var count: int = impact.facilities.count(kind)
@@ -2953,7 +2971,10 @@ func _confirm_removal(cells: Array[Vector2i], deck: bool) -> void:
 	if impact.routes > 0:
 		lines.append(("%d 隻鼠鼠的路線受影響" if zh else "%d mouse routes affected") % impact.routes)
 	if lines.is_empty():
-		lines.append("鼠鼠將拆除平台並回收建材。" if zh else "Mice will remove the platform and recover the material.")
+		if transit == "LIFT":
+			lines.append("拆除後可回收金屬。" if zh else "Recover metal after removal.")
+		else:
+			lines.append("拆除後可回收建材。" if zh else "Recover material after removal.")
 	else:
 		lines.append("設施可能損毀，物資會掉落。" if zh else "Fixtures may break and supplies will fall.")
 	dialog.dialog_text = "\n".join(lines)
@@ -3014,7 +3035,7 @@ func _tool_tip(cell: Vector2i) -> Dictionary:
 			text += "\n按 V 在工坊煉金屬，再升級鼠群工具。" if zh else "\nV · Refine metal and upgrade colony tools."
 		"NOT_CONNECTED_TO_EXCAVATED":
 			if world_grid.is_traversable(cell + Vector2i.DOWN):
-				text = "下方沒有可到達的工作位。沿側牆爬高，或按 9 搭平台，站到目標正下方 1 格。" if zh else "Climb a side wall or build a platform (9) one cell below."
+				text = "下方沒有可到達的工作位。沿側牆爬高，或按 9 搭平台，站到目標正下方 1 至 2 格。" if zh else "Climb a side wall or build a platform (9) one cell below."
 			else:
 				text = "沒有可到達的相鄰工作位。從已挖通處沿上下左右逐格挖近，不能斜挖。" if zh else "Dig from an accessible edge, one cardinal step at a time."
 		"PROTECTED_FEATURE":
@@ -3022,7 +3043,7 @@ func _tool_tip(cell: Vector2i) -> Dictionary:
 		"ALREADY_DESIGNATED":
 			text = "已排入挖掘，右鍵可取消。" if zh else "Already queued. Right-click to cancel."
 		"OK":
-			text = "左鍵標記挖掘。鼠鼠可貼牆攀爬，每次挖上下左右相鄰 1 格。" if zh else "Click to dig. Mice climb walls and dig one cardinal step."
+			text = "左鍵標記挖掘。鼠鼠可貼牆攀爬，向上挖 2 格，其餘方向 1 格。" if zh else "Click to dig. Mice climb walls and dig one cardinal step."
 		_:
 			text = _reason_text(reason)
 	if info.kind == "ground":

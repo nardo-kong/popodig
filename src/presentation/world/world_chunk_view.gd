@@ -128,6 +128,15 @@ func _draw() -> void:
 			_draw_root_information(cell_coord, rect)
 			_draw_water_information(cell_coord, rect)
 			_draw_seal_information(cell_coord, rect)
+			if world_grid.transit.has(cell_coord):
+				var lift=world_grid.transit[cell_coord]=="LIFT"
+				var base=rect.position
+				for dx in [3,12]:
+					draw_rect(Rect2(base+Vector2(dx,0),Vector2(2,16)),Color("70949e") if lift else Color("9b5629"))
+					draw_rect(Rect2(base+Vector2(dx,0),Vector2(.6,16)),Color("efc180"))
+				for dy in [2,7,12]:
+					draw_rect(Rect2(base+Vector2(4,dy),Vector2(9,1.4)),Color("8ce7df") if lift else Color("deb174"))
+				if lift:draw_circle(rect.get_center(),2,Color("fff8ac"))
 			if world_grid.has_platform(cell_coord):
 				var edge := Vector2(rect.position.x, rect.end.y - 3.0)
 				var supported: bool = world_grid.has_floor(cell_coord)

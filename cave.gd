@@ -76,8 +76,6 @@ func setup(game, cave_mode):
 	s._notifications._entries.clear()
 	s.notifications_view.refresh(0)
 	s._update_hud()
-	print("CAVE ",zones.get_zones().size()," units, harvest ",s.root_feature_system.harvest_root_at(h+Vector2i(-1,6)))
-	if "--capture" in OS.get_cmdline_user_args(): check()
 
 func focus():
 	s.world_camera.position=Vector2(h*16)+Vector2(8,42)
@@ -159,6 +157,9 @@ func _process(dt):
 	if not expanded and s._has_pointer_event and s.dig_cursor_view.visible and not s.dig_cursor_view.valid and not s.world_camera.input_blocked:
 		var tip=s._tool_tip(s._mouse_cell())
 		if not tip.is_empty():goal.text=str(tip.title)+"　·　"+str(tip.action).split("\n")[0]
+	if s.planner!=null and (s.planner.active or not s.planner.mode.is_empty()):
+		info.text="暖燈洞穴   ·   "+s.colony_status_label.text+"   ·   "+s.planner.plan.Names.get(s.planner.current(),"規劃")
+		goal.text="左鍵拖選   ·   右鍵撤回   ·   Enter 確認   ·   Esc 放棄" if s.planner.active else "從可達處向上或向下拖建   ·   按 1 返回挖掘"
 	if s._paused:info.text="暫停　"+info.text
 
 func particles():
@@ -170,29 +171,6 @@ func particles():
 		var c=h+Vector2i(8 if x<136 else 9,7)
 		if w.get_water_units(c)==2:motes.draw_line(Vector2(x,112+sin(clock*2+i)),Vector2(x+3,112+sin(clock*2+i)),Color("97ffee"),0.5)
 
-func check():
-	await get_tree().create_timer(0.8).timeout
-	await RenderingServer.frame_post_draw
-	get_viewport().get_texture().get_image().save_png("res://play.png")
-	var foot=h+Vector2i(-1,6)
-	s._set_tool(s.Tool.FOOD_FORAGE)
-	for down in [true,false]:
-		var event=InputEventMouseButton.new()
-		event.button_index=MOUSE_BUTTON_LEFT
-		event.pressed=down
-		event.position=s.world_view.get_global_transform_with_canvas()*(Vector2(foot+Vector2i.UP)*16+Vector2(8,8))
-		s._handle_dig_input(event)
-	if s._zone_dialog!=null:s._zone_dialog.get_ok_button().pressed.emit()
-	s._set_tool(s.Tool.DIG)
-	s._begin_paint(s.PaintAction.DESIGNATE,h+Vector2i(-6,0))
-	s._end_paint()
-	for i in 700:s.colony_simulation.fixed_tick(0.05)
-	var z=zones.get_zone_at(foot)
-	print("CHECK dig=",dig_count," forage=",z.setup_state if z else -1," batches=",s.colony_simulation.get_production_system().completed_batches," root=",s.worldgen_result.feature_registry.get_feature(w.get_feature_id(foot+Vector2i(0,-2))).metadata)
-	await get_tree().create_timer(.45).timeout
-	await RenderingServer.frame_post_draw
-	get_viewport().get_texture().get_image().save_png("res://later.png")
-	get_tree().quit()
 func sheet(name):
 	var im = load("res://look/"+name+".png").get_image()
 	if im.is_compressed():im.decompress()

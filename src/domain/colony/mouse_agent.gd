@@ -421,7 +421,10 @@ func _advance_movement(delta_seconds: float) -> Dictionary:
 	if _path_service.get_topology_revision() != path_revision:
 		if not _rebuild_path():
 			return _handle_unreachable("TOPOLOGY_REPATH_FAILED")
-	_move_progress += delta_seconds * _move_cells_per_second
+	if _path.is_empty():
+		_set_arrival_state()
+		return _tick_result(true,"OK")
+	_move_progress += delta_seconds * _move_cells_per_second * _path_service.speed_factor(current_cell,_path[0],carried_item_count>0)
 	while _move_progress >= 1.0 and not _path.is_empty():
 		var next_cell: Vector2i = _path[0]
 		if not _path_service.is_walkable(next_cell):

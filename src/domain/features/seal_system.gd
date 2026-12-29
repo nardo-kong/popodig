@@ -87,10 +87,10 @@ func _recover_soil(cell: Vector2i) -> void:
 func preview_build(kind: String, cells: Array) -> Dictionary:
 	var result := {
 		"ok": false, "reason_code": "INVALID_PLAN",
-		"material_type": "SOIL" if kind == "SOIL" else "GENERAL_MATERIAL",
+		"material_type": "METAL" if kind=="LIFT" else "SOIL" if kind == "SOIL" else "GENERAL_MATERIAL",
 		"material_required": cells.size(),
 	}
-	if cells.is_empty() or kind not in ["SOIL", "PLATFORM"]:
+	if cells.is_empty() or kind not in ["LADDER", "LIFT", "SOIL", "PLATFORM"]:
 		return result
 	var planned := {}
 	for cell: Vector2i in cells:
@@ -132,7 +132,7 @@ func request_build(kind: String, cells: Array) -> Dictionary:
 
 
 func request_dismantle(cell: Vector2i) -> Dictionary:
-	if not _world.has_platform(cell):
+	if not _world.has_platform(cell) and not _world.transit.has(cell):
 		return _result(false, "NO_PLATFORM", -1, cell)
 	if _requests.has(cell):
 		return _result(false, REASON_ALREADY_REQUESTED, -1, cell)
@@ -150,7 +150,7 @@ func _can_build(request: Dictionary) -> bool:
 	var cell: Vector2i = request.cell
 	match request.get("kind", "SEAL"):
 		"DISMANTLE":
-			return _world.has_platform(cell)
+			return _world.has_platform(cell) or _world.transit.has(cell)
 		"SOIL":
 			return (
 				_world.get_zone_id(cell + Vector2i.DOWN) < 0 and
@@ -196,7 +196,7 @@ func inspect_request(cell: Vector2i) -> String:
 		return REASON_OUT_OF_BOUNDS
 	if _world.is_exterior(cell):
 		return REASON_EXTERIOR
-	if _world.is_sealed(cell) or _world.has_platform(cell):
+	if _world.is_sealed(cell) or _world.has_platform(cell) or _world.transit.has(cell):
 		return REASON_ALREADY_SEALED
 	if _requests.has(cell):
 		return REASON_ALREADY_REQUESTED
@@ -222,16 +222,18 @@ func complete_seal(cell: Vector2i, delivered_material: int, item_type: String = 
 			return _result(false, "OCCUPIED", int(request.request_id), cell)
 		if _items != null and not _items.clear_for_backfill(cell):
 			return _result(false, "OCCUPIED", int(request.request_id), cell)
-	if kind not in ["PLATFORM", "DISMANTLE"] and not _displace_water(cell):
+	if kind not in ["PLATFORM", "DISMANTLE","LADDER","LIFT"] and not _displace_water(cell):
 		request.blocked = true
 		_requests[cell] = request
 		return _result(false, REASON_WATER_DISPLACEMENT_BLOCKED, int(request.request_id), cell)
 	var built := false
 	match kind:
 		"DISMANTLE":
-			if _items == null or _items.add_pile("GENERAL_MATERIAL", cell, 1) < 0:
+			if _items == null or _items.add_pile("METAL" if _world.transit.get(cell)=="LIFT" else "GENERAL_MATERIAL", cell, 1) < 0:
 				return _result(false, "NO_REFUND_SPACE", int(request.request_id), cell)
-			built = _world.remove_platform(cell)
+			built = _world.remove_platform(cell) if _world.has_platform(cell) else _world.set_transit(cell,"")
+		"LADDER","LIFT":
+			built=_world.set_transit(cell,kind)
 		"PLATFORM":
 			built = _world.build_platform(cell)
 		"SOIL":
@@ -361,20 +363,20 @@ func apply_save_data(data: Dictionary) -> Dictionary:
 	if data.get("pending", []) is not Array:
 		return {"ok": false, "error": "invalid construction queue"}
 	for entry: Variant in data.get("pending", []):
-		if entry is not Array or entry.size() != 4 or entry[1] not in ["SOIL", "PLATFORM", "SEAL", "DISMANTLE"]:
+		if entry is not Array or entry.size() != 4 or entry[1] not in ["LADDER", "LIFT", "SOIL", "PLATFORM", "SEAL", "DISMANTLE"]:
 			return {"ok": false, "error": "invalid construction request"}
 		for field: int in [0, 2, 3]:
 			if (entry[field] is not int and entry[field] is not float) or int(entry[field]) != entry[field]:
 				return {"ok": false, "error": "invalid construction coordinate"}
 		var cell := Vector2i(int(entry[2]), int(entry[3]))
 		var id := int(entry[0])
-		if id < 1 or ids.has(id) or restored.has(cell) or not _world.is_traversable(cell) or _world.has_platform(cell) != (entry[1] == "DISMANTLE"):
+		if id < 1 or ids.has(id) or restored.has(cell) or not _world.is_traversable(cell) or (_world.has_platform(cell) or _world.transit.has(cell)) != (entry[1] == "DISMANTLE"):
 			return {"ok": false, "error": "invalid construction site"}
 		ids[id] = true
 		next_id = maxi(next_id, id + 1)
 		restored[cell] = {
 			"request_id": id, "cell": cell, "kind": entry[1], "blocked": false,
-			"material_type": {"SOIL": "SOIL", "DISMANTLE": ""}.get(entry[1], "GENERAL_MATERIAL"),
+			"material_type": {"SOIL": "SOIL", "LIFT":"METAL", "DISMANTLE": ""}.get(entry[1], "GENERAL_MATERIAL"),
 			"material_required": 0 if entry[1] == "DISMANTLE" else 1,
 		}
 	_requests = restored

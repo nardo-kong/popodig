@@ -143,7 +143,7 @@ func enqueue_seal(source_pile_id: int, work_cell: Vector2i, seal_cell: Vector2i,
 	if _item_system == null or count <= 0:
 		return null
 	var source_pile: ItemPile = _item_system.get_pile(source_pile_id)
-	if source_pile == null or source_pile.item_type not in [ItemSystemScript.GENERAL_MATERIAL, ItemSystemScript.SOIL]:
+	if source_pile == null or source_pile.item_type not in [ItemSystemScript.GENERAL_MATERIAL, ItemSystemScript.SOIL,"METAL"]:
 		return null
 	if _committed_source_count(source_pile_id) + count > source_pile.count:
 		return null
