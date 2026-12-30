@@ -175,6 +175,8 @@ static var _debug_seed_override_set := false
 static var _debug_seed_override := 0
 var workshop
 var planner
+var household
+var first_home := false
 static var _pending_load_path := ""
 
 
@@ -191,10 +193,13 @@ func _ready() -> void:
 	var seed_value := _debug_seed_override if _debug_seed_override_set else int(worldgen_config.get("default_seed", 137042))
 	var main_entry := get_tree().current_scene == self or bool(get_meta("show_start_menu", false))
 	var cave_mode := _has_user_argument("--resume-cave") or _has_user_argument("--warm-cave")
+	var solo_launch := _has_user_argument("--first-home")
+	if solo_launch and SaveServiceScript.verification_directory.is_empty():
+		SaveServiceScript.verification_directory = OS.get_user_data_dir().get_base_dir().path_join("Dig Down · 初來小窩/saves")
 	if cave_mode and SaveServiceScript.verification_directory.is_empty():
 		SaveServiceScript.verification_directory = OS.get_user_data_dir().get_base_dir().path_join("Dig Down · 暖燈洞穴/saves")
 	world_camera.max_zoom = 8.0
-	if _pending_load_path.is_empty() and _has_user_argument("--resume-cave"):
+	if _pending_load_path.is_empty() and (_has_user_argument("--resume-cave") or solo_launch):
 		var autosave = SaveServiceScript.get_save_directory().path_join("autosave.json")
 		if FileAccess.file_exists(autosave):
 			_pending_load_path = autosave
@@ -203,7 +208,10 @@ func _ready() -> void:
 		if bool(_loaded_start_document.get("ok", false)):
 			seed_value = int(_loaded_start_document.data.header.seed)
 	elif main_entry:
-		seed_value = 137042 if cave_mode else int(Time.get_unix_time_from_system() * 1000000) % 2147483647
+		seed_value = 137042 if cave_mode or solo_launch else int(Time.get_unix_time_from_system() * 1000000) % 2147483647
+	first_home = solo_launch or (main_entry and not cave_mode and _pending_load_path.is_empty() and not _has_user_argument("--verify-playtest"))
+	if not _pending_load_path.is_empty():
+		first_home = _loaded_start_document.get("data",{}).has("household")
 	_current_seed = seed_value
 	worldgen_result = StructuredWorldGeneratorScript.new().generate_result(worldgen_config, seed_value)
 	world_grid = worldgen_result.world
@@ -326,7 +334,7 @@ func _ready() -> void:
 				GameLog.failure("SAVE", "Loaded save could not be applied: %s" % String(apply_result.error))
 		else:
 			GameLog.failure("SAVE", "Save could not be loaded: %s" % String(load_result.error))
-	if not _loaded_from_save and _has_user_argument("--resume-cave") and not _loaded_start_document.is_empty():
+	if not _loaded_from_save and ((_has_user_argument("--resume-cave") and not _loaded_start_document.is_empty()) or (solo_launch and not _loaded_start_document.is_empty())):
 		_session_started = false
 		get_tree().quit(1)
 		return
@@ -436,8 +444,12 @@ func _ready() -> void:
 	GameLog.info("WORLDGEN", "Phase 7 water-enabled world generated seed=%d content_hash=%d features=%d repairs=%d mice=%d" % [seed_value, worldgen_result.get_content_hash(), worldgen_result.feature_registry.count(), world_grid.metadata.repairs.size(), mice.size()])
 	var demo = preload("res://cave.gd").new()
 	add_child(demo)
-	demo.setup(self, cave_mode)
-	if main_entry and not cave_mode and not _loaded_from_save:
+	demo.setup(self, cave_mode or first_home)
+	if first_home:
+		household = preload("res://src/presentation/world/home_life.gd").new()
+		add_child(household)
+		household.setup(self,demo,_loaded_start_document.get("data",{}).get("household",{}))
+	if main_entry and not cave_mode and not solo_launch and not _loaded_from_save:
 		_show_start()
 	workshop = preload("res://workshop.gd").new()
 	get_node("UI/Root").add_child(workshop)
@@ -480,6 +492,7 @@ func _process(delta: float) -> void:
 	var ticks := 0
 	while not _paused and _simulation_accumulator >= _simulation_step and ticks < 8 * time_control.speed:
 		colony_simulation.fixed_tick(_simulation_step)
+		if household!=null:household.advance(_simulation_step)
 		_simulated_seconds += _simulation_step
 		_simulation_accumulator -= _simulation_step
 		ticks += 1
@@ -536,6 +549,7 @@ func _build_save_document() -> Dictionary:
 		document["water"] = water_system.to_save_data()
 	if stability != null:
 		document["stability"] = stability.to_save_data()
+	if household!=null:document["household"]=household.life.data.duplicate(true)
 	if planner!=null:document["build_queue"]=planner.plan.save_queue()
 	return document
 
@@ -729,6 +743,10 @@ func _zone_ready(zone_system, zone_type: int) -> bool:
 func _on_chapter_advanced(new_chapter: int, growth_count: int) -> void:
 	if _telemetry != null:
 		_telemetry.record_chapter_advance(new_chapter)
+	if household!=null:
+		household.life.data.invitations+=growth_count
+		_push_notification("chapter",_chapter_display_name(new_chapter)+" · 有新鄰居路過，按 B 查看。",world_grid.metadata.start_cell,0,8)
+		return
 	var spawned := _spawn_growth_mice(growth_count)
 	_push_notification(
 		"chapter",
@@ -884,6 +902,9 @@ func _push_notification(category: String, text: String, focus_cell: Vector2i, co
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if household!=null and household.handle(event):
+		get_viewport().set_input_as_handled()
+		return
 	if planner!=null and not world_camera.input_blocked and not is_instance_valid(_zone_dialog) and planner.handle(event):
 		get_viewport().set_input_as_handled()
 		return
@@ -1103,6 +1124,11 @@ func _handle_dig_input(event: InputEvent) -> bool:
 				elif _is_zone_tool() and not _zone_selection.is_empty():
 					if _current_tool==Tool.FOOD_FORAGE and _zone_selection.size()==1:
 						var foot=_zone_selection[0] as Vector2i
+						if household!=null:
+							var crop=household.crop_at(foot)
+							if crop!=null:
+								var spots=root_feature_system.available_positions(crop.id)
+								if not spots.is_empty():foot=spots[0]
 						if root_feature_system.harvest_root_at(foot)<0:foot+=Vector2i.DOWN
 						if root_feature_system.harvest_root_at(foot)>=0:_zone_selection.assign([foot,foot+Vector2i.UP])
 					_open_zone_plan(_zone_selection.duplicate())
@@ -1648,6 +1674,8 @@ func _on_reservoir_breached(feature_id: int, cell: Vector2i, _danger_cells: Arra
 func _on_region_collapsed(cells: Array, absorbed_water_units: int) -> void:
 	if _telemetry != null:
 		_telemetry.record_collapse(cells)
+	if first_home and not cells.any(func(p):return world_view.get_node("FogOfWar").distance_to_frontier(p)<=1):
+		return
 	var water_note := "" if int(absorbed_water_units) <= 0 else " %d water sank into the rubble." % int(absorbed_water_units)
 	if _vfx_view != null and not cells.is_empty():
 		var centroid := Vector2.ZERO
@@ -1665,6 +1693,8 @@ func _on_region_collapsed(cells: Array, absorbed_water_units: int) -> void:
 
 
 func _on_critical_warning(cells: Array) -> void:
+	if first_home and not cells.any(func(p):return world_view.get_node("FogOfWar").distance_to_frontier(p)<=1):
+		return
 	_slow_for_danger()
 	_tutorial_flags["stability_warning"] = true
 	if _audio_director != null:
@@ -1909,8 +1939,8 @@ func _seed_initial_supplies() -> void:
 	var home: Vector2i = world_grid.metadata.start_cell
 	var food_cell := _find_traversable_cell(home, [Vector2i(-4, 0), Vector2i(-3, 0), Vector2i(-2, 0), Vector2i.LEFT])
 	var material_cell := _find_traversable_cell(home, [Vector2i(4, 0), Vector2i(3, 0), Vector2i(2, 0), Vector2i.RIGHT])
-	colony_simulation.add_item_pile(ItemSystemScript.FOOD, food_cell, 8)
-	colony_simulation.add_item_pile(ItemSystemScript.GENERAL_MATERIAL, material_cell, 10)
+	colony_simulation.add_item_pile(ItemSystemScript.FOOD, food_cell, 3 if first_home else 8)
+	colony_simulation.add_item_pile(ItemSystemScript.GENERAL_MATERIAL, material_cell, 4 if first_home else 10)
 
 
 ## QA colony/zone demos benchmark three-mouse concurrency; the campaign now
@@ -2826,7 +2856,7 @@ func _verify_playtest() -> void:
 
 
 func _sync_camera_input() -> void:
-	world_camera.input_blocked = (workshop != null and workshop.visible) or _settings_open or _book_open or _help_open or _guide_open or (_start_view != null and _start_view.visible)
+	world_camera.input_blocked = (household!=null and household.page.visible) or (workshop != null and workshop.visible) or _settings_open or _book_open or _help_open or _guide_open or (_start_view != null and _start_view.visible)
 
 
 func _toggle_resource_guide() -> void:
@@ -3004,6 +3034,17 @@ func _tool_tip(cell: Vector2i) -> Dictionary:
 	var info: Dictionary = _hover_info.inspect(cell, Localization.current())
 	if info.is_empty() or info.kind == "unknown":
 		return info
+	if household!=null:
+		var crop=household.crop_at(cell)
+		if crop!=null:
+			var kind=crop.metadata.get("crop","塊根")
+			var remaining=int(crop.metadata.food_reserve_units)
+			var timing={"潮菇":"鄰水時每 32 秒長一份","活根":"每 55 秒長一份","塊根":"採完即止"}
+			return {"kind":"root","title":kind+" · 餘 %d 份"%remaining,"body":timing[kind],"action":"按 4 選這裏建覓食區，保留根部。" if remaining>0 else "已採完。按 B 尋找其他食源。"}
+		for m in colony_simulation.get_mice():
+			if m.current_cell==cell and household.life.data.residents.has(m.mouse_id):
+				var r=household.life.data.residents[m.mouse_id]
+				return {"kind":"mouse","title":r.name,"body":household.life.CHARACTERS[int(r.trait)],"action":"按 B 查看家園日記或改名。"}
 	var shop = _workshop_at(cell)
 	if shop != null and _paint_action == PaintAction.NONE:
 		var state = colony_simulation.get_production_system().status(shop.zone_id)

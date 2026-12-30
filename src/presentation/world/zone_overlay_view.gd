@@ -9,6 +9,7 @@ var _preview_width := 1
 var zone_system
 var _collection_count := 0
 var cell_size := 16
+var bed_art := {}
 var artwork={}
 var editing := false
 var selected_zone_type := ZoneScript.Type.SLEEPING
@@ -76,7 +77,7 @@ func _draw() -> void:
 
 func _draw_dressing(zone: Zone) -> void:
 	if zone.is_unit and not artwork.is_empty():
-		var tex=artwork["home"+str(zone.zone_type)]
+		var tex=artwork[bed_art.get(zone.zone_id,"home0") if zone.zone_type==0 else "home"+str(zone.zone_type)]
 		var width=[28.0,21.0,14.0,31.0][zone.zone_type]
 		var size=tex.get_size()*width/tex.get_width()
 		var point=Vector2(zone.identity_anchor*16)+Vector2(16 if zone.zone_type==3 else 8,16)

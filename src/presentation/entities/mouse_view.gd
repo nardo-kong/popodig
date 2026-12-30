@@ -87,6 +87,25 @@ func _draw() -> void:
 	var lean := 0.0
 	if animations_enabled and working:
 		lean = 0.12 * _facing
+	if poses.has("life2") and mouse_agent.has_meta("resident"):
+		var pose=mouse_agent.get_meta("gesture","") if idle else ""
+		if mouse_agent.get_meta("keepsake",false):pose="life2" if _palette_index else ""
+		if eating or mouse_agent.get_meta("nibble",false):pose="mice0"
+		if resting:pose="mice2"
+		if _palette_index>0 and pose.is_empty():pose="life2"
+		if not pose.is_empty():
+			var sprite=poses[pose]
+			var dim=sprite.get_size()*(17.0 if resting else 13.0 if _palette_index else 14.0)/sprite.get_width()
+			if animations_enabled and pose in ["life0","life1"]:
+				lean+=sin(_work_phase)*.085
+				bob-=absf(sin(_work_phase))*.7
+			draw_set_transform(Vector2.ZERO,lean,Vector2(-_facing,1))
+			var tint=Color.WHITE if _palette_index==0 or pose=="life2" else Color("bbb2c9")
+			if _palette_index>1:tint=[Color("ffdaa0"),Color("c2d7ef"),Color("edc8b8")][_palette_index%3]
+			draw_texture_rect(sprite,Rect2(Vector2(-dim.x/2, (2.0 if resting else 8.0)-dim.y+bob),dim),false,tint)
+			draw_set_transform(Vector2.ZERO,0,Vector2.ONE)
+			if working or carrying: _draw_state_accents(state_name,working,resting,fleeing,moving,eating,idle,carrying,bob)
+			return
 	if not poses.is_empty() and (resting or eating or (carrying and mouse_agent.carried_item_type=="FOOD")):
 		var tex=poses["mice2" if resting else "mice0"]
 		var size=tex.get_size()*(18.0 if resting else 13.0)/tex.get_width()

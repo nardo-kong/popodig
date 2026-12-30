@@ -25,6 +25,9 @@ func setup(game, cave_mode):
 	h=w.metadata.start_cell
 	zones=s.colony_simulation.get_zone_system()
 	for key in ["home","world","mice"]: sheet(key)
+	if game.first_home:
+		sheet("life",3)
+		sheet("keepsakes",4)
 	s.zone_overlay_view.artwork=sprites
 	MouseView.poses=sprites
 	if not cave_mode:
@@ -89,20 +92,27 @@ func build():
 			if w.get_feature_id(c)<0:
 				w.set_excavated(c,true)
 				w.set_stability_base(c,0)
+	if s.first_home:
+		# Load-bearing stone ribs divide the two exposed lower ceilings.
+		for offset in [Vector2i(-5,3),Vector2i(3,4)]:
+			var rib=h+offset
+			if w.is_solid(rib) and w.get_feature_id(rib)<0:
+				w.set_material(rib,CellData.TerrainMaterial.STONE)
 	for x in [8,9]:w.set_water_units(h+Vector2i(x,7),2)
 	var a=h+Vector2i(-1,4)
 	var f=GeneratedFeature.new("root_cluster",a,[a])
-	f.metadata={"food_opportunity":true,"food_reserve_units":24,"initial_food_yield":2,"food_produced_total":0,"forage_interval_seconds":8.0,"food_depleted":false,"lifecycle_state":"SIGNAL","reveal_count":0}
+	f.metadata={"food_opportunity":true,"food_reserve_units":10 if s.first_home else 24,"initial_food_yield":0 if s.first_home else 2,"food_produced_total":0,"forage_interval_seconds":8.0,"food_depleted":false,"lifecycle_state":"SIGNAL","reveal_count":0}
 	s.worldgen_result.feature_registry.add_feature(f)
 	w.set_feature_id(a,f.id)
 	w.set_material(a,CellData.TerrainMaterial.ROOT_SOIL)
 	s.root_feature_system.reveal_feature(f.id,a+Vector2i.DOWN)
-	s._ensure_qa_mice(2)
+	if not s.first_home:s._ensure_qa_mice(2)
 	var mice=s.colony_simulation.get_mice()
 	mice[0].current_cell=h+Vector2i(-4,2)
-	mice[0].rest=0.06
-	mice[1].current_cell=h+Vector2i(3,2)
+	mice[0].rest=0.85 if s.first_home else 0.06
+	if not s.first_home:mice[1].current_cell=h+Vector2i(3,2)
 	for unit in [[Zone.Type.SLEEPING,-4,2],[Zone.Type.STORAGE,0,2],[Zone.Type.PRODUCTION,-6,6]]:
+		if s.first_home and unit[0]!=Zone.Type.SLEEPING:continue
 		var foot=h+Vector2i(unit[1],unit[2])
 		var selection=[foot,foot+Vector2i.UP]
 		if unit[0]==Zone.Type.PRODUCTION:selection.append_array([foot+Vector2i.RIGHT,foot+Vector2i(1,-1)])
@@ -114,7 +124,7 @@ func build():
 		var z=zones.get_zone_at(foot)
 		zones.begin_setup(z.zone_id)
 		zones.apply_setup_material(z.zone_id,z.setup_material_required,20)
-	s.colony_simulation.add_item_pile("STONE",h+Vector2i(-3,6),4)
+	if not s.first_home:s.colony_simulation.add_item_pile("STONE",h+Vector2i(-3,6),4)
 	s._tutorial_flags.clear()
 
 func _input(e):
@@ -139,7 +149,7 @@ func _process(dt):
 	lamp_node.rotation=0.013*sin(clock*1.3)
 	lamp_node.visible=w.is_solid(h+Vector2i(-4,-4))
 	fire.enabled=lamp_node.visible
-	mushroom.visible=w.has_floor(h+Vector2i(7,6))
+	mushroom.visible=not s.first_home and w.has_floor(h+Vector2i(7,6))
 	root_sprite.visible=w.is_solid(h+Vector2i(-1,4))
 	motes.queue_redraw()
 	hud.get_node("TutorialPanel").visible=false
@@ -150,16 +160,18 @@ func _process(dt):
 	if dig_count>0:hint="按 4 點下層橙色塊根，確認建設"
 	if zones.get_zones_by_type(Zone.Type.FOOD_FORAGE,true).size()>0:hint="觀察鼠鼠採集和搬運　·　按 2 在平地直拖兩格建第二個窩"
 	if s._is_zone_tool():hint="在有地板的空位直拖兩格，放開確認　·　工坊需要 2 × 2"
-	if s._current_tool==s.Tool.FOOD_FORAGE:hint="點下層橙色塊根，確認覓食區　·　按 1 回到挖掘"
+	if s._current_tool==s.Tool.FOOD_FORAGE:hint="點根系旁的平地或潮菇，確認覓食區　·　按 1 回到挖掘" if s.first_home else "點下層橙色塊根，確認覓食區　·　按 1 回到挖掘"
 	if s._feedback_seconds_remaining>0 and s._last_feedback not in ["feedback.choose_frontier","feedback.paint_zone"]:hint=s.dig_feedback_label.text
+	if s.household!=null and s._current_tool==s.Tool.DIG:hint=s.household.guide
 	goal.text=hint+"　　V 工具列　 G 全景　 ± 縮放"
-	if s._current_tool==s.Tool.DIG and s._mouse_cell()==h+Vector2i(-1,5):goal.text="食用塊根　·　按 4 再點一下，確認建設覓食區"
-	if not expanded and s._has_pointer_event and s.dig_cursor_view.visible and not s.dig_cursor_view.valid and not s.world_camera.input_blocked:
+	if not s.first_home and s._current_tool==s.Tool.DIG and s._mouse_cell()==h+Vector2i(-1,5):goal.text="食用塊根　·　按 4 再點一下，確認建設覓食區"
+	if not expanded and (not s.first_home or w.is_solid(s._mouse_cell())) and s._has_pointer_event and s.dig_cursor_view.visible and not s.dig_cursor_view.valid and not s.world_camera.input_blocked:
 		var tip=s._tool_tip(s._mouse_cell())
 		if not tip.is_empty():goal.text=str(tip.title)+"　·　"+str(tip.action).split("\n")[0]
 	if s.planner!=null and (s.planner.active or not s.planner.mode.is_empty()):
 		info.text="暖燈洞穴   ·   "+s.colony_status_label.text+"   ·   "+s.planner.plan.Names.get(s.planner.current(),"規劃")
 		goal.text="左鍵拖選   ·   右鍵撤回   ·   Enter 確認   ·   Esc 放棄" if s.planner.active else "從可達處向上或向下拖建   ·   按 1 返回挖掘"
+	if s.first_home: info.text=info.text.replace("暖燈洞穴","初來小窩")
 	if s._paused:info.text="暫停　"+info.text
 
 func particles():
@@ -171,15 +183,16 @@ func particles():
 		var c=h+Vector2i(8 if x<136 else 9,7)
 		if w.get_water_units(c)==2:motes.draw_line(Vector2(x,112+sin(clock*2+i)),Vector2(x+3,112+sin(clock*2+i)),Color("97ffee"),0.5)
 
-func sheet(name):
+func sheet(name,columns=2):
 	var im = load("res://look/"+name+".png").get_image()
 	if im.is_compressed():im.decompress()
-	for i in 4:
-		var part = im.get_region(Rect2i((i%2)*627,(i/2)*627,627,627))
-		var a = Vector2i(627,627)
+	for i in columns*columns:
+		var side=im.get_width()/columns
+		var part=im.get_region(Rect2i((i%columns)*side,(i/columns)*side,side,side))
+		var a = Vector2i(side,side)
 		var b = Vector2i.ZERO
-		for y in 627:
-			for x in 627:
+		for y in side:
+			for x in side:
 				if part.get_pixel(x,y).a > 0.45:
 					a = a.min(Vector2i(x,y))
 					b = b.max(Vector2i(x,y))
