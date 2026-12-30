@@ -78,12 +78,12 @@ func _test_collapse_updates_topology_and_mice_recover() -> void:
 		food_on_open_ground = food_on_open_ground and world.is_traversable(pile.cell)
 	_assert_true(surviving_food <= 4, "Collapse only ever destroys a bounded share of stored goods")
 	_assert_true(food_on_open_ground, "Surviving goods rest on open ground, never inside solid rubble")
-	var dig_result: Dictionary = context.dig_system.designate_path([Vector2i(8, 3)])
+	var dig_result: Dictionary = context.dig_system.designate_path([Vector2i(6, 3)])
 	_assert_true(dig_result.ok, "Ordinary DIG can target collapsed rubble next to surviving space")
 	var reopened := false
 	for _tick: int in range(600):
 		colony.fixed_tick(0.05)
-		if world.is_traversable(Vector2i(8, 3)):
+		if world.is_traversable(Vector2i(6, 3)):
 			reopened = true
 			break
 	_assert_true(reopened, "Autonomous digging re-opens the rubble and restores the passage")

@@ -50,12 +50,46 @@ var results: Array[Dictionary] = []
 
 
 func run() -> Array[Dictionary]:
+	_test_unit_build_and_removal()
 	_test_space_commands_support_normal_colony_life()
 	_test_inaccessible_pile_waits_for_topology_without_capacity_leak()
 	_test_existing_overcapacity_is_rebalanced()
 	_test_threatened_storage_evacuates_while_walkable()
 	_test_carrier_finds_distant_safe_stash_beyond_full_storage()
 	return results
+
+
+func _test_unit_build_and_removal() -> void:
+	var context := _context(false)
+	var colony = context.colony
+	var zones = colony.get_zone_system()
+	var items = colony.get_item_system()
+	var rack := ZoneScript.Type.STORAGE
+	var anchor := Vector2i(2, 5)
+	var selection := [anchor, anchor + Vector2i.UP, anchor + Vector2i.RIGHT, anchor + Vector2i.RIGHT + Vector2i.UP]
+	var plan: Dictionary = zones.preview_units(rack, selection)
+	_assert_true(zones.confirm_units(rack, selection, plan.anchors).ok, "Two rack plans can be confirmed before materials arrive")
+	colony.add_item_pile(ItemSystemScript.GENERAL_MATERIAL, Vector2i(1, 5), 1)
+	for _tick: int in range(180):
+		colony.fixed_tick(0.05)
+	var built: Array[Zone] = []
+	for zone: Zone in zones.get_zones():
+		if zone.setup_state == ZoneScript.SetupState.SET_UP:
+			built.append(zone)
+	_assert_equal(built.size(), 1, "One material completes exactly one rack")
+	if built.size() != 1:
+		return
+	anchor = built[0].identity_anchor
+	_assert_equal(items.get_cell_capacity(anchor), 12, "A completed rack holds twelve items")
+	colony.add_item_pile(ItemSystemScript.FOOD, anchor, 3)
+	zones.request_removal([anchor])
+	_assert_true(zones.get_zone_at(anchor).dismantling, "Rack removal waits for evacuation and labour")
+	for _tick: int in range(100):
+		colony.fixed_tick(0.05)
+		if zones.get_zone_at(anchor) == null:
+			break
+	_assert_true(zones.get_zone_at(anchor) == null and items.get_total_count(ItemSystemScript.FOOD) == 3, "Workers empty and dismantle the last rack without deleting its food")
+	_assert_equal(items.get_total_count(ItemSystemScript.GENERAL_MATERIAL), 1, "Dismantling returns the paid material once")
 
 
 func _test_space_commands_support_normal_colony_life() -> void:

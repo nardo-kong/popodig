@@ -23,6 +23,8 @@ var _zone_system
 var _dig_system
 var _config: Dictionary = {}
 var _forage_accumulators: Dictionary = {}
+var _harvest_claims: Dictionary = {}
+var _occupied_positions: Dictionary = {}
 
 
 func configure(
@@ -44,6 +46,8 @@ func configure(
 	_dig_system = dig_system
 	_config = config.duplicate(true)
 	_forage_accumulators.clear()
+	_harvest_claims.clear()
+	_occupied_positions.clear()
 	_initialize_feature_contracts()
 	if _dig_system != null:
 		_dig_system.cell_excavated.connect(_on_cell_excavated)
@@ -71,6 +75,122 @@ func fixed_tick(delta_seconds: float) -> void:
 				break
 			elapsed -= interval
 		_forage_accumulators[feature.id] = minf(elapsed, interval)
+
+
+# Inspect only exposed faces, never the contents of the next soil tile.
+func harvest_root_at(cell: Vector2i) -> int:
+	if _feature_registry == null or not _world.has_floor(cell):
+		return -1
+	for space: Vector2i in [cell, cell + Vector2i.UP]:
+		if not _world.is_traversable(space) or _world.get_water_units(space) > 0:
+			return -1
+	for space: Vector2i in [cell, cell + Vector2i.UP]:
+		for face: Vector2i in _world.get_cardinal_neighbors(space):
+			if not _world.is_solid(face):
+				continue
+			var feature = _feature_registry.get_feature(_world.get_feature_id(face))
+			if feature != null and feature.type_id == "root_cluster" and not feature.hidden and bool(feature.metadata.get("food_opportunity", false)) and int(feature.metadata.get("food_reserve_units", 0)) > 0:
+				return feature.id
+	return -1
+
+
+func available_positions(feature_id: int) -> Array[Vector2i]:
+	var result: Array[Vector2i] = []
+	var feature = _feature_registry.get_feature(feature_id)
+	if feature == null or feature.hidden or feature.type_id != "root_cluster" or int(feature.metadata.get("food_reserve_units", 0)) <= 0:
+		return result
+	var checked := {}
+	for face: Vector2i in feature.cells:
+		for adjacent: Vector2i in _world.get_cardinal_neighbors(face):
+			if not _world.is_traversable(adjacent):
+				continue
+			for foot: Vector2i in [adjacent, adjacent + Vector2i.DOWN]:
+				if checked.has(foot):
+					continue
+				checked[foot] = true
+				if harvest_root_at(foot) != feature_id:
+					continue
+				var plan: Dictionary = _zone_system.preview_units(ZoneScript.Type.FOOD_FORAGE, [foot, foot + Vector2i.UP], self)
+				if not plan.anchors.is_empty():
+					result.append(foot)
+	return result
+
+
+static func worker_limit(feature) -> int:
+	var total := int(feature.metadata.get("food_reserve_units", 0)) + int(feature.metadata.get("food_produced_total", 0))
+	return 3 if total >= 32 else 2 if total >= 16 else 1
+
+
+func worker_count(feature_id: int, working_only: bool = true) -> int:
+	var count := 0
+	for claim: Dictionary in _harvest_claims.values():
+		if claim.id == feature_id and (not working_only or claim.working):
+			count += 1
+	return count
+
+
+func claim_harvest(mouse_id: String, origin: Vector2i, path_service, hazards) -> Vector2i:
+	var chosen := Vector2i(-1, -1)
+	var best_distance := 1 << 28
+	var chosen_root := -1
+	for zone in _zone_system.get_zones_by_type(ZoneScript.Type.FOOD_FORAGE, true):
+		if not zone.is_unit or zone.setup_state != ZoneScript.SetupState.SET_UP:
+			continue
+		var cell: Vector2i = zone.identity_anchor
+		if _occupied_positions.has(cell) or (hazards != null and hazards.is_job_blocked(cell)):
+			continue
+		var id := harvest_root_at(cell)
+		if id < 0:
+			continue
+		var feature = _feature_registry.get_feature(id)
+		if worker_count(id, false) >= mini(worker_limit(feature), int(feature.metadata.food_reserve_units)):
+			continue
+		var route: Array = path_service.find_path(origin, cell)
+		if not route.is_empty() and route.size() < best_distance:
+			chosen = cell
+			best_distance = route.size()
+			chosen_root = id
+	if chosen_root >= 0:
+		_harvest_claims[mouse_id] = {"id": chosen_root, "cell": chosen, "working": false}
+		_occupied_positions[chosen] = mouse_id
+	return chosen
+
+
+func release_harvest(mouse_id: String) -> void:
+	if _harvest_claims.has(mouse_id):
+		_occupied_positions.erase(_harvest_claims[mouse_id].cell)
+		_harvest_claims.erase(mouse_id)
+
+
+func can_harvest(mouse_id: String) -> bool:
+	if not _harvest_claims.has(mouse_id):
+		return false
+	var claim: Dictionary = _harvest_claims[mouse_id]
+	var zone = _zone_system.get_zone_at(claim.cell)
+	return zone != null and zone.is_unit and zone.zone_type == ZoneScript.Type.FOOD_FORAGE and zone.valid and zone.setup_state == ZoneScript.SetupState.SET_UP and harvest_root_at(claim.cell) == claim.id
+
+
+# Progress belongs to the finished position, so interruptions and reloads
+# do not consume a second food unit or reset the mouse's work.
+func work_harvest(mouse_id: String, cell: Vector2i, delta: float) -> String:
+	if delta <= 0.0 or not can_harvest(mouse_id) or _harvest_claims[mouse_id].cell != cell:
+		return "HARVEST_INVALID"
+	var claim: Dictionary = _harvest_claims[mouse_id]
+	claim.working = true
+	var feature = _feature_registry.get_feature(claim.id)
+	_set_state(feature, STATE_STABLE)
+	var progress: Dictionary = feature.metadata.get("harvest_seconds", {})
+	var key := str(_world.cell_to_index(cell))
+	var elapsed := float(progress.get(key, 0.0)) + delta
+	var duration := maxf(0.1, float(feature.metadata.forage_interval_seconds))
+	progress[key] = minf(duration, elapsed)
+	feature.metadata.harvest_seconds = progress
+	if elapsed + 0.00001 < duration:
+		return "HARVESTING"
+	if not _produce_food(feature, cell, 1):
+		return "HARVEST_BLOCKED"
+	progress.erase(key)
+	return "HARVEST_COMPLETED"
 
 
 func reveal_feature(feature_id: int, exposure_cell: Vector2i) -> Dictionary:
@@ -176,6 +296,12 @@ func _find_forage_cell(feature) -> Vector2i:
 	var candidates: Array[Vector2i] = []
 	for zone in _zone_system.get_zones_by_type(ZoneScript.Type.FOOD_FORAGE, true):
 		if zone.setup_state != ZoneScript.SetupState.SET_UP:
+			continue
+		# Only pre-planning saves use passive collection. Never stack the
+		# compatibility timer with a real worker on the same root.
+		if zone.is_unit:
+			if harvest_root_at(zone.identity_anchor) == feature.id:
+				return Vector2i(-1, -1)
 			continue
 		for zone_cell: Vector2i in zone.cells:
 			if _distance_to_feature(feature, zone_cell) <= radius:

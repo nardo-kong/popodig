@@ -14,6 +14,9 @@ const TILE_OVERSHOOT_UNITS := 0.5
 const EXTERIOR_BASE_COLOR := Color("302822")
 const EXCAVATED_BASE_COLOR := Color("171413")
 
+var soil_layer: Node2D
+var soil_points=[]
+var soil_tiles=[]
 var world_grid
 var world_chunk
 var feature_registry
@@ -34,6 +37,12 @@ func configure(
 	registry = null,
 	_signal_config: Dictionary = {}
 ) -> void:
+	soil_layer=Node2D.new()
+	soil_layer.z_index=-1
+	soil_layer.material=ShaderMaterial.new()
+	soil_layer.material.shader=preload("res://earth.gdshader")
+	soil_layer.draw.connect(_soil)
+	add_child(soil_layer)
 	world_grid = grid
 	world_chunk = chunk
 	feature_registry = registry
@@ -90,7 +99,7 @@ func _draw() -> void:
 			if material == CellDataScript.TerrainMaterial.EMPTY:
 				draw_rect(rect, EXTERIOR_BASE_COLOR)
 			elif world_grid.is_excavated(cell_coord):
-				draw_rect(rect, EXCAVATED_BASE_COLOR)
+				pass
 				var burrow_tile: Dictionary = atlas.get_burrow_interior_tile(TerrainAtlasViewScript.cell_variant_hash(cell_coord))
 				if not burrow_tile.is_empty():
 					texture_cells.append(rect.position)
@@ -98,21 +107,17 @@ func _draw() -> void:
 			else:
 				var tile: Dictionary = atlas.get_tile_for_material(material, TerrainAtlasViewScript.cell_variant_hash(cell_coord))
 				if not tile.is_empty():
-					draw_rect(rect, tile.base_color)
+					pass
 					texture_cells.append(rect.position)
 					texture_tiles.append(tile)
 				else:
 					draw_rect(rect, _legacy_material_color(material, cell_coord))
-	for quad_index: int in range(texture_cells.size()):
-		var tile: Dictionary = texture_tiles[quad_index]
-		draw_texture_rect_region(
-			tile.texture,
-			Rect2(texture_cells[quad_index], Vector2.ONE * cell_size).grow(TILE_OVERSHOOT_UNITS),
-			tile.source_rect
-		)
+	soil_points=texture_cells
+	soil_tiles=texture_tiles
+	soil_layer.queue_redraw()
 	# Terrain-transition pass (docs/art/12 §5): edge bands + notch silhouettes
 	# hide the straight tile grid at material boundaries and excavated lips.
-	_draw_terrain_edges()
+	_organic()
 	for local_y: int in range(world_chunk.size.y):
 		for local_x: int in range(world_chunk.size.x):
 			var cell_coord: Vector2i = world_chunk.origin + Vector2i(local_x, local_y)
@@ -123,6 +128,20 @@ func _draw() -> void:
 			_draw_root_information(cell_coord, rect)
 			_draw_water_information(cell_coord, rect)
 			_draw_seal_information(cell_coord, rect)
+			if world_grid.transit.has(cell_coord):
+				var lift=world_grid.transit[cell_coord]=="LIFT"
+				var base=rect.position
+				for dx in [3,12]:
+					draw_rect(Rect2(base+Vector2(dx,0),Vector2(2,16)),Color("70949e") if lift else Color("9b5629"))
+					draw_rect(Rect2(base+Vector2(dx,0),Vector2(.6,16)),Color("efc180"))
+				for dy in [2,7,12]:
+					draw_rect(Rect2(base+Vector2(4,dy),Vector2(9,1.4)),Color("8ce7df") if lift else Color("deb174"))
+				if lift:draw_circle(rect.get_center(),2,Color("fff8ac"))
+			if world_grid.has_platform(cell_coord):
+				var edge := Vector2(rect.position.x, rect.end.y - 3.0)
+				var supported: bool = world_grid.has_floor(cell_coord)
+				draw_rect(Rect2(edge, Vector2(cell_size, 3)), Color("754932") if supported else Color("933d36"))
+				draw_rect(Rect2(edge, Vector2(cell_size - 1, 1)), Color("efc58a") if supported else Color("ff8974"))
 			_draw_stability_information(cell_coord, rect)
 			if world_grid.is_protected(cell_coord):
 				draw_rect(rect.grow(-1.0), Color(0.68, 0.66, 0.61, 0.48), false, 1.0)
@@ -267,7 +286,7 @@ func _draw_root_information(cell_coord: Vector2i, rect: Rect2) -> void:
 		return
 	var feature = _feature_at(cell_coord)
 	if feature != null and feature.type_id == "root_cluster":
-		if feature.hidden:
+		if feature.hidden or not world_grid.is_solid(cell_coord) or feature.metadata.has("crop") or feature.get_meta("hanging",false):
 			# Hidden feature cells deliberately share their stratum color and draw no
 			# cell-perfect mark. Clues live in the surrounding field instead.
 			return
@@ -380,11 +399,11 @@ func _draw_water_body(cell_coord: Vector2i, rect: Rect2, units: int) -> void:
 	var capacity := 4 if water_system == null else maxi(1, int(water_system.get_cell_capacity()))
 	var ratio := clampf(float(units) / float(capacity), 0.0, 1.0)
 	var height := maxf(3.0, rect.size.y * ratio)
-	var water_rect := Rect2(Vector2(rect.position.x, rect.end.y - height), Vector2(rect.size.x, height)).grow(-1.0)
+	var water_rect := Rect2(Vector2(rect.position.x, rect.end.y - height), Vector2(rect.size.x, height))
 	# Depth gradient: lighter surface, darker pool bottom.
 	draw_polygon(
 		PackedVector2Array([water_rect.position, Vector2(water_rect.end.x, water_rect.position.y), water_rect.end, Vector2(water_rect.position.x, water_rect.end.y)]),
-		PackedColorArray([Color("5fa9bd", 0.72), Color("5fa9bd", 0.72), Color("2e6473", 0.82), Color("2e6473", 0.82)])
+		PackedColorArray([Color("46d7c3", 0.72), Color("5fa9bd", 0.72), Color("125365", 0.82), Color("2e6473", 0.82)])
 	)
 	# Meniscus highlight along the surface; the animated shimmer lives in
 	# WaterFxView so the static pass stays dirty-driven.
@@ -472,7 +491,7 @@ func _draw_stability_information(cell_coord: Vector2i, rect: Rect2) -> void:
 		draw_rect(rect.grow(-1.0), Color("5d4934", 0.5), false, 1.0)
 	# Reinforced roof support: timber frame prop (beam + posts) with shadow,
 	# replacing the Phase 8 placeholder lines.
-	if world_grid.is_reinforced(cell_coord):
+	if world_grid.is_reinforced(cell_coord) and (stability_system==null or not stability_system.posts.has(cell_coord)):
 		var beam := Rect2(rect.position + Vector2(1.0, 2.0), Vector2(rect.size.x - 2.0, 3.0))
 		draw_rect(beam.grow(0.5), Color(0.0, 0.0, 0.0, 0.25), true)
 		draw_rect(beam, Color("c9a86a"), true)
@@ -491,16 +510,7 @@ func _draw_stability_information(cell_coord: Vector2i, rect: Rect2) -> void:
 	var value: int = int(world_grid.get_stability_base(cell_coord))
 	if value > 0 and world_grid.is_traversable(cell_coord):
 		var thresholds: Array = world_grid.metadata.get("signal_thresholds", {}).get("instability", [35, 60, 80])
-		if value >= int(thresholds[2]):
-			var center := rect.get_center()
-			draw_colored_polygon(PackedVector2Array([
-				Vector2(center.x, center.y - 5.0),
-				Vector2(center.x + 5.0, center.y + 4.0),
-				Vector2(center.x - 5.0, center.y + 4.0),
-			]), Color("ef7c54", 0.92))
-			draw_rect(Rect2(center + Vector2(-0.75, -2.0), Vector2(1.5, 3.5)), Color("2b1d16"), true)
-			draw_rect(Rect2(center + Vector2(-0.75, 2.2), Vector2(1.5, 1.5)), Color("2b1d16"), true)
-		elif value >= int(thresholds[1]):
+		if value >= int(thresholds[1]):
 			# Branching cracks: a main fissure plus one hash-derived offshoot,
 			# wide enough to read at far zoom but still terrain-colored.
 			var crack_hash := absi(cell_coord.x * 37039 + cell_coord.y * 65537)
@@ -538,3 +548,94 @@ func _material_for_stratum(stratum_id: int) -> int:
 			return CellDataScript.TerrainMaterial.STONE
 		_:
 			return CellDataScript.TerrainMaterial.SOFT_SOIL
+
+func _soil():
+	for i in soil_points.size():
+		var tile=soil_tiles[i]
+		var rc=Rect2(soil_points[i],Vector2.ONE*cell_size)
+		var cell=world_chunk.origin+Vector2i(soil_points[i]/cell_size)
+		var inside=world_grid.is_excavated(cell)
+		var rock: bool = not inside and get_display_material(cell) in [CellData.TerrainMaterial.STONE, CellData.TerrainMaterial.FOUNDATION]
+		var tint = Color(.44,.38,.37,.995) if inside else Color(1,.9,.85)
+		if rock:tint = Color(1,1,1,.96)
+		soil_layer.draw_texture_rect_region(tile.texture,rc.grow(.13),tile.source_rect.grow(-9.0 if rock else -26.0),tint)
+
+func _organic():
+	for y in world_chunk.size.y:
+		for x in world_chunk.size.x:
+			var c=world_chunk.origin+Vector2i(x,y)
+			if not world_grid.is_excavated(c):
+				if get_display_material(c) in [4,5]:
+					_rock_border(c,Vector2(x,y)*cell_size)
+				continue
+			var origin=Vector2(x*16+8,y*16+8)
+			for d in [Vector2i.DOWN,Vector2i.UP,Vector2i.LEFT,Vector2i.RIGHT]:
+				if not world_grid.is_solid(c+d):continue
+				var side=Vector2(d.y,d.x)
+				var normal=Vector2(d)
+				var stone_edge = get_display_material(c+d) in [4,5]
+				var floor_edge=d==Vector2i.DOWN
+				var key=absi(c.x*119+c.y*941+d.x*17+d.y*739)
+				var p=origin+normal*8
+				# Continuous contour across tile boundaries, with a recessed inner shelf.
+				var tangent=int(p.x if d.y else p.y)
+				var colors=["514549","68636a","959598","c6bab0"] if stone_edge else (["50291c","894727","b96b37","efb864"] if floor_edge else ["41231a","62341f","854728","aa6032"])
+				for j in 16:
+					var t=tangent+j
+					var v=absi(hash(Vector2i(t,key)))
+					var at=p+side*(j-7.5)
+					var wave=sin(t*.29)+sin(t*.133)
+					var depth=.45+wave*.17 if floor_edge else 1.45+wave*.58+(v%4)*.22
+					var lip=at-normal*depth
+					var shade=2.6+wave*.65+(v%3)*.32
+					if not floor_edge:
+						draw_line(lip-normal*shade*2,lip,Color("763c202e"),1.04)
+						draw_line(lip-normal*shade,lip,Color("1b0c0980"),1.04)
+					draw_line(lip-normal*.55,at+normal*(3+wave*.8),Color(colors[0],.62),1.04)
+					draw_line(lip,at+normal*(1.1+(v%5)*.34),Color(colors[1],.81),1.04)
+					draw_line(lip,lip+normal*(.6+v%3*.26),Color(colors[2],.85),1.04)
+					if v%4!=0:draw_line(lip,lip+normal*.48,Color(colors[3],.68),1.04)
+					if v%3==0:draw_rect(Rect2(at+normal*(1+v%5),Vector2(.95,.66)),Color(colors[2],.56))
+				if floor_edge and not world_grid.get_water_units(c):
+					var a=p+Vector2(key%9-4,-.7)
+					if key%5==0:
+						for i in [-1,0,1]:
+							var tip=a+Vector2(i*1.85,-3.2+abs(i)*1.25)
+							draw_line(a,tip,Color("635323"),.68)
+							draw_rect(Rect2(tip-Vector2(.8,.45),Vector2(1.75,1.1)),Color("818036"))
+							draw_rect(Rect2(tip-Vector2(.7,.75),Vector2(1.1,.5)),Color("b2a349"))
+					elif key%3==1:
+						for i in 2:
+							var b=a+Vector2(2.5*i,-.42+i*.4)
+							draw_rect(Rect2(b-Vector2(1,0),Vector2(2.4-i*.6,1.2)),Color("72462e"))
+							draw_rect(Rect2(b-Vector2(.55,.3),Vector2(1.4,.5)),Color("b68658"))
+				if d==Vector2i.UP and key%5==1:
+					for i in 2:
+						var a=p+Vector2(2*i-2,1)
+						draw_line(a,a+Vector2(-1,2+i),Color("66452a"),.58)
+						draw_line(a+Vector2(-1,2+i),a+Vector2(.6,4+i),Color("827038"),.7)
+			# Soften interior right angles without changing the playable grid.
+			for sx in [-1,1]:
+				for sy in [-1,1]:
+					if not world_grid.is_solid(c+Vector2i(sx,0)) or not world_grid.is_solid(c+Vector2i(0,sy)):continue
+					var corner=origin+Vector2(sx,sy)*8
+					for j in 7:
+						var pos=corner-Vector2(sx*(j+.5),0)
+						draw_line(pos,pos-Vector2(0,sy*(7-j)),Color("1e0f0b52"),1.05)
+						if j<4:draw_line(pos,pos-Vector2(0,sy*(4-j)),Color("64341ee0"),1.05)
+
+
+func _rock_border(cell: Vector2i, origin: Vector2) -> void:
+	for direction in [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN]:
+		var adjacent: Vector2i = cell + direction
+		if not world_grid.is_solid(adjacent) or get_display_material(adjacent) in [4,5]:continue
+		var n := Vector2(direction)
+		var t := Vector2(n.y,n.x)
+		var edge := origin + Vector2.ONE*8 + n*8
+		for i in 16:
+			var key := absi(hash(cell+Vector2i(i,0)))
+			var pt := edge + t*(i-7.5)
+			var depth := 0.45 + pow(absf(i-7.5)/7.5,3)*2.5 + (key%4)*.32
+			draw_line(pt+n*.6,pt-n*(depth+.56),Color("312226bc"),1.05)
+			draw_line(pt+n*.6,pt-n*depth,Color("744327"),1.05)
+			if key%3==0:draw_rect(Rect2(pt-n*depth,Vector2(.7,.65)),Color("ac7144"))

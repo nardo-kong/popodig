@@ -95,6 +95,103 @@ func inspect_cell(zone_type: int, cell: Vector2i) -> Dictionary:
 	return _inspection(true, REASON_OK, cell)
 
 
+# One identity per facility preserves its own haul, work and occupancy through expansion.
+# Only the floor row has capacity. The head row is reserved clearance.
+const UNIT_COST := [1, 1, 0, 3]
+const UNIT_SECONDS := [6.0, 5.0, 3.0, 12.0]
+
+
+func preview_units(zone_type: int, selection: Array, roots = null) -> Dictionary:
+	var anchors: Array[Vector2i] = []
+	var rejected: Array[Dictionary] = []
+	var result := {"anchors": anchors, "rejected": rejected, "cost": 0, "seconds": 0.0, "width": 1}
+	if not _is_valid_type(zone_type):
+		return result
+	var width := 2 if zone_type == ZoneScript.Type.PRODUCTION else 1
+	result.width = width
+	var cells := _normalize_cells(selection)
+	var selected := {}
+	var occupied := {}
+	for cell: Vector2i in cells:
+		selected[cell] = true
+	for cell: Vector2i in cells:
+		if occupied.has(cell):
+			continue
+		var reason := ""
+		for dx: int in range(width):
+			var foot := cell + Vector2i(dx, 0)
+			var head := foot + Vector2i.UP
+			if not selected.has(foot):
+				reason = "UNIT_WIDTH"
+			elif not selected.has(head) or not _world.is_traversable(head):
+				reason = "UNIT_HEIGHT"
+			elif not _world.has_floor(foot):
+				reason = "UNIT_SUPPORT"
+			elif occupied.has(foot) or occupied.has(head) or _cell_types.has(foot) or _cell_types.has(head):
+				reason = REASON_ALREADY_ASSIGNED
+			elif _is_unit_head(foot):
+				reason = REASON_ALREADY_ASSIGNED
+			elif zone_type == ZoneScript.Type.PRODUCTION and _world.get_water_units(foot) > _dry_water_max_units:
+				reason = REASON_WET
+			else:
+				var check := inspect_cell(zone_type, foot)
+				if not check.ok:
+					reason = check.reason_code
+			if not reason.is_empty():
+				break
+		if reason.is_empty() and zone_type == ZoneScript.Type.FOOD_FORAGE and (roots == null or roots.harvest_root_at(cell) < 0):
+			reason = "UNIT_ROOT"
+		if not reason.is_empty():
+			rejected.append({"cell": cell, "reason_code": reason})
+			continue
+		anchors.append(cell)
+		for dx: int in range(width):
+			var foot := cell + Vector2i(dx, 0)
+			occupied[foot] = true
+			occupied[foot + Vector2i.UP] = true
+	result.rejected = rejected.filter(func(entry: Dictionary) -> bool: return not occupied.has(entry.cell))
+	result.cost = UNIT_COST[zone_type] * anchors.size()
+	result.seconds = UNIT_SECONDS[zone_type] * anchors.size()
+	return result
+
+
+func _is_unit_head(cell: Vector2i) -> bool:
+	var below: Zone = get_zone_at(cell + Vector2i.DOWN)
+	return below != null and below.is_unit
+
+
+func confirm_units(zone_type: int, selection: Array, chosen: Array, roots = null) -> Dictionary:
+	if chosen.is_empty():
+		return _change_result(false, REASON_EMPTY_SELECTION)
+	var plan := preview_units(zone_type, selection, roots)
+	if plan.anchors.slice(0, chosen.size()) != chosen:
+		return _change_result(false, "UNIT_CHANGED")
+	var changed: Array[Vector2i] = []
+	var created: Array[int] = []
+	for anchor: Vector2i in chosen:
+		var zone := ZoneScript.new(_next_zone_id, zone_type)
+		_next_zone_id += 1
+		zone.is_unit = true
+		zone.identity_anchor = anchor
+		zone.setup_material_required = UNIT_COST[zone_type]
+		zone.setup_work_remaining = UNIT_SECONDS[zone_type]
+		zone.dressing_seed = _make_dressing_seed(zone.zone_id, zone_type)
+		_zones[zone.zone_id] = zone
+		created.append(zone.zone_id)
+		for dx: int in range(plan.width):
+			var cell := anchor + Vector2i(dx, 0)
+			zone.cells.append(cell)
+			_cell_types[cell] = zone_type
+			_zone_by_cell[cell] = zone.zone_id
+			_world.set_zone_id(cell, zone.zone_id)
+			changed.append(cell)
+		_evaluate_zone(zone)
+		_rebuild_dressing_anchors(zone)
+	var result := _change_result(true, REASON_OK, changed, created, created)
+	zones_changed.emit(result)
+	return result
+
+
 func paint_zone(zone_type: int, cell_values: Array) -> Dictionary:
 	if not _is_valid_type(zone_type):
 		return _change_result(false, REASON_INVALID_ZONE_TYPE)
@@ -123,12 +220,44 @@ func reassign_cells(zone_type: int, cell_values: Array) -> Dictionary:
 	return paint_zone(zone_type, cell_values)
 
 
+# Finished units are taken apart by a worker. Materials already delivered to
+# an unfinished site remain there until the cancellation is collected.
+func request_removal(cell_values: Array) -> Dictionary:
+	var immediate: Array[Vector2i] = []
+	var scheduled: Array[Vector2i] = []
+	for cell: Vector2i in _normalize_cells(cell_values):
+		var zone: Zone = get_zone_at(cell)
+		if zone == null or zone.dismantling:
+			continue
+		if not zone.is_unit or (zone.setup_state != ZoneScript.SetupState.SET_UP and zone.setup_material_delivered == 0):
+			immediate.append(cell)
+			continue
+		zone.dismantling = true
+		zone.setup_work_remaining = UNIT_SECONDS[zone.zone_type] * 0.5
+		zone.setup_state = ZoneScript.SetupState.PENDING
+		zone.occupant_refs.clear()
+		scheduled.append_array(zone.cells)
+		setup_state_changed.emit(zone.zone_id, zone.setup_state)
+	if not immediate.is_empty():
+		var removed := erase_cells(immediate)
+		scheduled.append_array(removed.changed_cells)
+	if scheduled.is_empty():
+		return _change_result(false, REASON_NOT_ASSIGNED)
+	return _change_result(true, REASON_OK, scheduled)
+
+
 func erase_cells(cell_values: Array) -> Dictionary:
 	if not _contains_only_cells(cell_values):
 		return _change_result(false, REASON_OUT_OF_BOUNDS)
 	var cells := _normalize_cells(cell_values)
 	if cells.is_empty():
 		return _change_result(false, REASON_EMPTY_SELECTION)
+	var expanded := cells.duplicate()
+	for cell: Vector2i in cells:
+		var unit: Zone = get_zone_at(cell)
+		if unit != null and unit.is_unit:
+			expanded.append_array(unit.cells)
+	cells = _normalize_cells(expanded)
 	var changed: Array[Vector2i] = []
 	var rejected: Array[Dictionary] = []
 	for cell: Vector2i in cells:
@@ -280,8 +409,10 @@ func flush_world_changes() -> void:
 	var invalidated: Array[Vector2i] = []
 	for cell: Vector2i in _pending_invalidated_cells:
 		if _cell_types.has(cell) and not _world.is_traversable(cell):
-			_cell_types.erase(cell)
-			invalidated.append(cell)
+			var unit: Zone = get_zone_at(cell)
+			for affected: Vector2i in (unit.cells if unit != null and unit.is_unit else [cell]):
+				_cell_types.erase(affected)
+				invalidated.append(affected)
 	_pending_invalidated_cells.clear()
 	_pending_refresh_all = false
 	_refresh_batch_count += 1
@@ -321,11 +452,23 @@ func begin_setup(zone_id: int) -> Dictionary:
 	return _setup_result(true, REASON_OK, zone_id)
 
 
-func apply_setup_material(zone_id: int, amount: int) -> Dictionary:
+func apply_setup_material(zone_id: int, amount: int, delta_seconds: float = 0.0, items = null) -> Dictionary:
 	var zone: Zone = _zones.get(zone_id)
 	if zone == null:
 		return _setup_result(false, REASON_ZONE_NOT_FOUND, zone_id)
-	if amount <= 0:
+	if not zone.valid:
+		return _setup_result(false, REASON_ZONE_INVALID, zone_id)
+	if zone.dismantling:
+		if amount != 0 or items == null or zone.setup_state != ZoneScript.SetupState.IN_PROGRESS:
+			return _setup_result(false, REASON_SETUP_NOT_STARTED, zone_id)
+		zone.setup_work_remaining = maxf(0.0, zone.setup_work_remaining - maxf(0.0, delta_seconds))
+		if zone.setup_work_remaining > 0.00001 or (zone.zone_type == ZoneScript.Type.STORAGE and items.get_count_at(zone.identity_anchor) > 0):
+			return {"ok": true, "working": true, "completed": false}
+		if zone.setup_material_delivered > 0 and items.add_pile("GENERAL_MATERIAL", zone.identity_anchor, zone.setup_material_delivered) < 0:
+			return _setup_result(false, "REFUND_BLOCKED", zone_id)
+		erase_cells(zone.cells)
+		return {"ok": true, "completed": true, "dismantled": true}
+	if amount < 0 or (amount == 0 and zone.setup_material_delivered < zone.setup_material_required):
 		return _setup_result(false, REASON_INVALID_AMOUNT, zone_id)
 	if zone.setup_state != ZoneScript.SetupState.IN_PROGRESS:
 		return _setup_result(false, REASON_SETUP_NOT_STARTED, zone_id)
@@ -334,6 +477,11 @@ func apply_setup_material(zone_id: int, amount: int) -> Dictionary:
 		zone.setup_material_delivered + amount
 	)
 	if zone.setup_material_delivered >= zone.setup_material_required:
+		zone.setup_work_remaining = maxf(0.0, zone.setup_work_remaining - maxf(0.0, delta_seconds))
+		if zone.setup_work_remaining > 0.00001:
+			var working := _setup_result(true, REASON_OK, zone_id)
+			working["working"] = true
+			return working
 		zone.setup_state = ZoneScript.SetupState.SET_UP
 		zone.dressing_revision += 1
 		_rebuild_dressing_anchors(zone)
@@ -536,6 +684,7 @@ func _build_components() -> Array[Dictionary]:
 		_sort_cells(starts)
 		var start: Vector2i = starts[0]
 		var zone_type := int(remaining[start])
+		var unit: Zone = get_zone_at(start)
 		var cells: Array[Vector2i] = []
 		var cell_set: Dictionary = {}
 		var queue: Array[Vector2i] = [start]
@@ -547,6 +696,10 @@ func _build_components() -> Array[Dictionary]:
 			cells.append(current)
 			cell_set[current] = true
 			for neighbor: Vector2i in _world.get_cardinal_neighbors(current):
+				var other: Zone = get_zone_at(neighbor)
+				if (unit != null and unit.is_unit) or (other != null and other.is_unit):
+					if unit != other:
+						continue
 				if remaining.has(neighbor) and int(remaining[neighbor]) == zone_type:
 					remaining.erase(neighbor)
 					queue.append(neighbor)
@@ -568,6 +721,11 @@ func _evaluate_zone(zone: Zone) -> void:
 	var shallow_water_cells := 0
 	var reachable_cells := 0
 	for cell: Vector2i in zone.cells:
+		if zone.is_unit:
+			if not _world.has_floor(cell):
+				_append_unique(zone.invalid_reasons, "UNIT_SUPPORT")
+			if not _world.is_traversable(cell + Vector2i.UP):
+				_append_unique(zone.invalid_reasons, "UNIT_HEIGHT")
 		if not _world.is_traversable(cell):
 			_append_unique(zone.invalid_reasons, REASON_NOT_EXCAVATED)
 		var water_units: int = _world.get_water_units(cell)
@@ -575,7 +733,7 @@ func _evaluate_zone(zone: Zone) -> void:
 			_append_unique(zone.invalid_reasons, REASON_FLOODED)
 		elif water_units > _dry_water_max_units:
 			shallow_water_cells += 1
-			if zone.zone_type == ZoneScript.Type.STORAGE:
+			if zone.zone_type in [ZoneScript.Type.STORAGE, ZoneScript.Type.PRODUCTION]:
 				_append_unique(zone.invalid_reasons, REASON_WET)
 		if _is_colony_reachable(cell):
 			reachable_cells += 1
@@ -603,6 +761,9 @@ func _rebuild_dressing_anchors(zone: Zone) -> void:
 	zone.dressing_anchors.clear()
 	if zone.cells.is_empty():
 		return
+	if zone.is_unit:
+		zone.dressing_anchors.append(zone.identity_anchor)
+		return
 	var stride := maxi(1, zone.cells.size() / 3)
 	var offset := zone.dressing_seed % stride
 	for index: int in range(offset, zone.cells.size(), stride):
@@ -614,6 +775,9 @@ func _rebuild_dressing_anchors(zone: Zone) -> void:
 
 
 func _copy_persistent_state(source: Zone, target: Zone) -> void:
+	target.is_unit = source.is_unit
+	target.dismantling = source.dismantling
+	target.setup_work_remaining = source.setup_work_remaining
 	target.identity_anchor = source.identity_anchor
 	target.setup_state = source.setup_state
 	target.setup_material_required = source.setup_material_required
@@ -687,7 +851,8 @@ func _setup_request(zone: Zone) -> Dictionary:
 		"material_type": "GENERAL_MATERIAL",
 		"material_required": zone.setup_material_required,
 		"material_delivered": zone.setup_material_delivered,
-		"material_remaining": maxi(0, zone.setup_material_required - zone.setup_material_delivered),
+		"material_remaining": 0 if zone.dismantling else maxi(0, zone.setup_material_required - zone.setup_material_delivered),
+		"dismantling": zone.dismantling,
 		"dressing_seed": zone.dressing_seed,
 	}
 
@@ -752,7 +917,7 @@ func _append_unique(values: PackedStringArray, value: String) -> void:
 
 
 func _is_valid_type(zone_type: int) -> bool:
-	return zone_type >= ZoneScript.Type.SLEEPING and zone_type <= ZoneScript.Type.FOOD_FORAGE
+	return zone_type >= ZoneScript.Type.SLEEPING and zone_type <= ZoneScript.Type.PRODUCTION
 
 
 func _make_dressing_seed(zone_id: int, zone_type: int) -> int:
@@ -782,6 +947,9 @@ func to_save_data() -> Dictionary:
 			"identity_anchor": [zone.identity_anchor.x, zone.identity_anchor.y],
 			"valid": zone.valid,
 			"suitability": zone.suitability,
+			"is_unit": zone.is_unit,
+			"dismantling": zone.dismantling,
+			"setup_work_remaining": zone.setup_work_remaining,
 			"setup_state": zone.setup_state,
 			"setup_material_required": zone.setup_material_required,
 			"setup_material_delivered": zone.setup_material_delivered,
@@ -817,6 +985,9 @@ func apply_save_data(data: Dictionary) -> Dictionary:
 			zone.identity_anchor = Vector2i(int(identity_anchor_entry[0]), int(identity_anchor_entry[1]))
 		zone.valid = bool(entry.valid)
 		zone.suitability = float(entry.suitability)
+		zone.is_unit = bool(entry.get("is_unit", false))
+		zone.dismantling = bool(entry.get("dismantling", false))
+		zone.setup_work_remaining = maxf(0.0, float(entry.get("setup_work_remaining", 0.0)))
 		zone.setup_state = int(entry.setup_state)
 		zone.setup_material_required = int(entry.setup_material_required)
 		zone.setup_material_delivered = int(entry.setup_material_delivered)

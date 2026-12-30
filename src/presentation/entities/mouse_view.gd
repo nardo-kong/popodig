@@ -2,7 +2,7 @@ class_name MouseView
 extends Node2D
 
 const MouseMasterTexture := preload("res://assets/art/production/entities/mouse_master_idle_01.png")
-const MASTER_HEIGHT_UNITS := 18.0
+const MASTER_HEIGHT_UNITS := 23.0
 
 # Phase 11 mouse animation set (docs/art/12_ART_BIBLE.md §10): the production
 # master sprite is the body; every state animates it code-side (bob, squash,
@@ -15,6 +15,7 @@ const EAR_COLOR := Color("d9aa9a")
 const EYE_COLOR := Color("1e1714")
 const TOOL_COLOR := Color("e0c28d")
 
+static var poses={}
 static var master_default := true
 static var animations_enabled := true
 
@@ -27,6 +28,7 @@ var _facing := -1.0
 
 
 func configure(agent, logical_cell_size: int, palette_index: int = 0) -> void:
+	texture_filter=CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	mouse_agent = agent
 	cell_size = logical_cell_size
 	_palette_index = palette_index
@@ -42,7 +44,7 @@ func _process(delta: float) -> void:
 	var previous_x := position.x
 	var state_name := String(mouse_agent.get_state_name())
 	# Fleeing breathes faster; resting breathes slower; working paces the tool.
-	var pace := 14.0 if state_name == "FLEEING" else 9.0 if state_name == "DIGGING" else 3.5 if state_name == "RESTING" else 6.0
+	var pace := 14.0 if state_name == "FLEEING" else 9.0 if state_name in ["DIGGING", "HARVESTING"] else 3.5 if state_name == "RESTING" else 6.0
 	_work_phase = fmod(_work_phase + delta * pace, TAU)
 	position = position.lerp(_target_position(), minf(1.0, delta * 14.0))
 	if absf(position.x - previous_x) > 0.25:
@@ -61,8 +63,12 @@ func _draw() -> void:
 	if mouse_agent == null:
 		return
 	var state_name := String(mouse_agent.get_state_name())
-	var working := state_name == "DIGGING"
+	var working := state_name in ["DIGGING", "HARVESTING"]
 	var resting := state_name == "RESTING"
+	if not resting:
+		draw_set_transform(Vector2(0,7.75),0,Vector2(1,.21))
+		draw_circle(Vector2.ZERO,5.8,Color("1b0b097a"))
+		draw_set_transform(Vector2.ZERO)
 	var fleeing := state_name == "FLEEING"
 	var moving := state_name == "MOVING" or state_name == "HAULING"
 	var eating := state_name == "EATING"
@@ -85,6 +91,32 @@ func _draw() -> void:
 	var lean := 0.0
 	if animations_enabled and working:
 		lean = 0.12 * _facing
+	if poses.has("life2") and mouse_agent.has_meta("resident"):
+		var pose=mouse_agent.get_meta("gesture","") if idle else ""
+		if mouse_agent.get_meta("keepsake",false):pose="life2" if _palette_index else ""
+		if eating or mouse_agent.get_meta("nibble",false):pose="mice0"
+		if resting:pose="mice2"
+		if _palette_index>0 and pose.is_empty():pose="life2"
+		if not pose.is_empty():
+			var sprite=poses[pose]
+			var dim=sprite.get_size()*(17.0 if resting else 13.0 if _palette_index else 14.0)/sprite.get_width()
+			if animations_enabled and pose in ["life0","life1"]:
+				lean+=sin(_work_phase)*.085
+				bob-=absf(sin(_work_phase))*.7
+			draw_set_transform(Vector2.ZERO,lean,Vector2(-_facing,1))
+			var tint=Color.WHITE if _palette_index==0 or pose=="life2" else Color("bbb2c9")
+			if _palette_index>1:tint=[Color("ffdaa0"),Color("c2d7ef"),Color("edc8b8")][_palette_index%3]
+			draw_texture_rect(sprite,Rect2(Vector2(-dim.x/2, (2.0 if resting else 8.0)-dim.y+bob),dim),false,tint)
+			draw_set_transform(Vector2.ZERO,0,Vector2.ONE)
+			if working or carrying: _draw_state_accents(state_name,working,resting,fleeing,moving,eating,idle,carrying,bob)
+			return
+	if not poses.is_empty() and (resting or eating or (carrying and mouse_agent.carried_item_type=="FOOD")):
+		var tex=poses["mice2" if resting else "mice0"]
+		var size=tex.get_size()*(18.0 if resting else 13.0)/tex.get_width()
+		draw_set_transform(Vector2.ZERO,0,Vector2(-_facing,1))
+		draw_texture_rect(tex,Rect2(Vector2(-size.x/2, (2.0 if resting else 8.0)-size.y+bob),size),false)
+		draw_set_transform(Vector2.ZERO,0,Vector2.ONE)
+		return
 	if _use_master and MouseMasterTexture != null:
 		_draw_master_body(bob, lean, resting)
 	else:
@@ -101,7 +133,7 @@ func _draw_master_body(bob: float, lean: float, resting: bool) -> void:
 	var body_scale := Vector2(1.12, 0.82) if (resting and animations_enabled) else Vector2.ONE
 	size = Vector2(size.x * body_scale.x, size.y * body_scale.y)
 	# Feet anchored near the cell floor like the placeholder body.
-	var origin := Vector2(-size.x * 0.5, 7.0 - size.y + bob)
+	var origin := Vector2(-size.x * 0.5, 10.0 - size.y + bob)
 	draw_set_transform(Vector2.ZERO, lean, Vector2(_facing, 1.0))
 	draw_texture_rect(MouseMasterTexture, Rect2(origin, size), false)
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
@@ -161,10 +193,11 @@ func _draw_state_accents(state_name: String, working: bool, resting: bool, fleei
 			draw_line(Vector2(1.2 * _facing, -1.5), Vector2(3.2 * _facing, -1.5), EYE_COLOR, 1.0)
 	if carrying:
 		# Carried item rides on the back, clear of the head silhouette.
-		var carry_color := Color("d76d52") if String(mouse_agent.carried_item_type) == "FOOD" else Color("d1b26f")
-		var bag_origin := Vector2(-3.0, -13.5 + bob) if not resting else Vector2(-3.0, -11.0 + bob)
-		draw_rect(Rect2(bag_origin, Vector2(6.0, 5.0)), carry_color, true)
-		draw_rect(Rect2(bag_origin, Vector2(6.0, 5.0)), OUTLINE, false, 1.0)
+		var id := String(mouse_agent.carried_item_type)
+		var icon := ResourceVisuals.texture(id)
+		if icon != null:
+			var center := Vector2(0.0, -11.5 + bob) if not resting else Vector2(0.0, -9.0 + bob)
+			draw_texture_rect(icon, ResourceVisuals.fitted_rect(id, center, 10.0), false)
 	if fleeing:
 		var warning := PackedVector2Array([Vector2(-3.5, -16.0), Vector2(3.5, -16.0), Vector2(0.0, -22.0)])
 		draw_colored_polygon(warning, Color("ef7c54"))

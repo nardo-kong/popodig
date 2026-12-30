@@ -13,7 +13,8 @@ var results: Array[Dictionary] = []
 func run() -> Array[Dictionary]:
 	_test_three_mouse_management_and_debug_contract()
 	_test_hunger_interrupts_low_priority_dig()
-	_test_rest_uses_home_fallback()
+	_test_rest_uses_safe_ground()
+	_test_grounded_motion()
 	_test_danger_interrupt_flee_and_recover()
 	_test_danger_route_avoids_warning_cells()
 	_test_blocked_hazard_cell_can_escape()
@@ -64,7 +65,27 @@ func _test_hunger_interrupts_low_priority_dig() -> void:
 	_assert_equal(colony.get_item_system().get_total_count(ItemSystemScript.FOOD), 1, "Eating consumes exactly one Food item")
 
 
-func _test_rest_uses_home_fallback() -> void:
+func _test_grounded_motion() -> void:
+	var balance := _balance(1)
+	balance.pathfinding.grounded_movement = true
+	var context := _simulation_context(balance, 12, true)
+	var paths = context.path_service
+	var colony = context.colony
+	var start := Vector2i(1, 4)
+	_assert_true(not paths.find_path(start, Vector2i(1, 2)).is_empty(), "Mice climb a connected wall")
+	_assert_true(paths.find_path(start, Vector2i(5, 2)).is_empty(), "Mice cannot travel horizontally through empty air")
+	var rack := Vector2i(5, 4)
+	var pile_id: int = colony.add_item_pile("FOOD", rack, 2)
+	var mouse: MouseAgent = colony.get_mice()[0]
+	mouse.current_cell = Vector2i(5, 2)
+	colony.fixed_tick(0.05)
+	_assert_equal(mouse.current_cell, rack, "A mouse without a wall or floor lands safely")
+	context.world.set_excavated(rack + Vector2i.DOWN, true)
+	colony.fixed_tick(0.05)
+	_assert_equal(colony.get_item_system().get_pile(pile_id).cell, rack + Vector2i.DOWN, "Loose food drops after its floor is removed")
+
+
+func _test_rest_uses_safe_ground() -> void:
 	var context := _simulation_context(_balance(1), 12)
 	var colony = context.colony
 	var mouse: MouseAgent = colony.get_mice()[0]
@@ -72,12 +93,14 @@ func _test_rest_uses_home_fallback() -> void:
 	mouse.rest = 0.1
 	var result: Array[Dictionary] = colony.fixed_tick(0.05)
 	_assert_equal(result[0].reason_code, "REST_INTERRUPTED", "Low rest starts autonomous fallback rest behavior")
-	_assert_true(mouse.current_job_id.begins_with("rest:"), "Rest action targets the temporary home fallback")
+	_assert_true(mouse.current_job_id.begins_with("rest:"), "Rest action chooses safe ground")
+	colony.fixed_tick(0.1)
+	_assert_true(is_equal_approx(mouse.rest, 0.136), "Ground rest recovers at 60 percent of the configured rate")
 	for _tick: int in range(100):
 		colony.fixed_tick(0.1)
 		if mouse.rest >= 0.9:
 			break
-	_assert_equal(mouse.current_cell, context.world.metadata.start_cell, "Pre-zone rest returns mouse to start-cell home fallback")
+	_assert_equal(mouse.current_cell, Vector2i(8, 3), "Safe ground avoids a commute when no nest is available")
 	_assert_true(mouse.rest >= 0.9, "Rest recovers to configured resume threshold")
 
 

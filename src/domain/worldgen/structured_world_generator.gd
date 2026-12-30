@@ -1,6 +1,7 @@
 class_name StructuredWorldGenerator
 extends RefCounted
 
+const DiscoveryScript = preload("res://src/domain/features/discovery_system.gd")
 const CellDataScript = preload("res://src/domain/world/cell_data.gd")
 const GeneratedFeatureScript = preload("res://src/domain/worldgen/generated_feature.gd")
 const SignalSystemScript = preload("res://src/domain/features/signal_system.gd")
@@ -410,6 +411,8 @@ func _ensure_required_reservoir_shoulders(context: WorldGenContext) -> void:
 
 
 func _stage_signal_fields(context: WorldGenContext) -> void:
+	if bool(context.config.get("discoveries_enabled", true)):
+		DiscoveryScript.populate(context)
 	for feature: GeneratedFeature in context.feature_registry.get_features_by_role("feature"):
 		var channel := ""
 		match feature.type_id:
@@ -716,6 +719,12 @@ func _validated_world_size(value: Variant) -> Vector2i:
 
 
 func _finalize_world_metadata(context: WorldGenContext) -> void:
+	# Classify the real footprint after overlap trimming and repairs. Loaded
+	# worlds bypass this generator and keep their exact remaining supply.
+	for root in context.feature_registry.get_features("root_cluster"):
+		if bool(root.metadata.get("food_opportunity", false)):
+			root.metadata.food_reserve_units = 8 if root.cells.size() <= 19 else 16 if root.cells.size() <= 22 else 32
+			root.metadata.food_depleted = false
 	var validation: Dictionary = context.validation_report
 	context.world.metadata.generation_valid = bool(validation.get("valid", false))
 	context.world.metadata.validation_metrics = (validation.get("metrics", {}) as Dictionary).duplicate(true)

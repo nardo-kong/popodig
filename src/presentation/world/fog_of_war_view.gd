@@ -36,6 +36,12 @@ func mark_stale() -> void:
 	_stale = true
 
 
+func distance_to_frontier(cell: Vector2i) -> int:
+	if world_grid == null or _visibility.is_empty() or not world_grid.is_in_bounds(cell):
+		return radius + 1
+	return _visibility[world_grid.cell_to_index(cell)]
+
+
 func is_cell_visible(cell: Vector2i) -> bool:
 	if world_grid == null or _visibility.is_empty():
 		return true
@@ -134,12 +140,19 @@ func _draw() -> void:
 	for y: int in range(from_cell.y, to_cell.y + 1):
 		for x: int in range(from_cell.x, to_cell.x + 1):
 			var level := _visibility[y * _grid_width + x]
-			if level <= 1:
-				continue
-			var fade := clampf(float(level - 1) / float(maxi(1, radius)), 0.0, 1.0)
-			var color := DARK_COLOR
-			color.a = 0.35 + 0.65 * fade
-			draw_rect(Rect2(Vector2(x, y) * cell_size, Vector2.ONE * cell_size), color, true)
+			if level==0:continue
+			var rect=Rect2(Vector2(x,y)*cell_size,Vector2.ONE*cell_size)
+			var colors=PackedColorArray()
+			for corner in [Vector2i.ZERO,Vector2i.RIGHT,Vector2i.ONE,Vector2i.DOWN]:
+				var v=Vector2i(x,y)+corner
+				var total=0.0
+				for delta in [Vector2i.ZERO,Vector2i.LEFT,-Vector2i.ONE,Vector2i.UP]:
+					var pt=v+delta
+					if world_grid.is_in_bounds(pt):total+=minf(_visibility[pt.y*_grid_width+pt.x],4)
+				var tone=DARK_COLOR
+				tone.a=smoothstep(0.5,2.9,total*.25)
+				colors.append(tone)
+			draw_polygon(PackedVector2Array([rect.position,Vector2(rect.end.x,rect.position.y),rect.end,Vector2(rect.position.x,rect.end.y)]),colors)
 
 
 func _visible_world_rect() -> Rect2:

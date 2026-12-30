@@ -14,10 +14,12 @@ enum State {
 	EATING,
 	RESTING,
 	FLEEING,
+	HARVESTING,
 }
 
 const ACTION_NONE := "NONE"
 const ACTION_DIG := "DIG"
+const ACTION_HARVEST := "HARVEST"
 const ACTION_HAUL_PICKUP := "HAUL_PICKUP"
 const ACTION_HAUL_DROPOFF := "HAUL_DROPOFF"
 const ACTION_EAT := "EAT"
@@ -50,6 +52,8 @@ var _item_system
 var _zone_system
 var _seal_system
 var _stability_system
+var _production_system
+var _harvest_system
 var _needs_enabled := false
 var _home_cell := Vector2i(-1, -1)
 var _sleep_zone_id := -1
@@ -75,6 +79,9 @@ var _path: Array[Vector2i] = []
 var _travel_target := Vector2i(-1, -1)
 var _action_kind := ACTION_NONE
 var _current_priority := 0.0
+var await_dispatch := false
+var last_dig := Vector2i(-100,-100)
+var continuity := 0.0
 var _current_dig_job
 var _current_general_job
 var _item_reservation_id := -1
@@ -113,6 +120,10 @@ func configure_colony(job_system, item_system, home_cell: Vector2i, balance: Dic
 	_rest_retry_remaining = 0.0
 
 
+func configure_harvest(system) -> void:
+	_harvest_system = system
+
+
 func configure_zones(zone_system, balance: Dictionary = {}) -> void:
 	_zone_system = zone_system
 	var zones: Dictionary = balance.get("zones", {})
@@ -124,7 +135,9 @@ func configure_environment(seal_system, stability_system = null) -> void:
 	_stability_system = stability_system
 
 
-func fixed_tick(delta_seconds: float) -> Dictionary:
+func fixed_tick(delta_seconds: float, coordinate := false) -> Dictionary:
+	await_dispatch = false
+	continuity = maxf(0.0, continuity - delta_seconds)
 	if delta_seconds <= 0.0:
 		return _tick_result(false, "INVALID_DELTA")
 	if _world == null or _path_service == null or _dig_system == null:
@@ -138,13 +151,21 @@ func fixed_tick(delta_seconds: float) -> Dictionary:
 		if not need_result.is_empty():
 			return need_result
 	if state == State.IDLE:
-		return _claim_work()
+		return _claim_work(coordinate)
 	if state == State.MOVING:
 		return _advance_movement(delta_seconds)
+	if state == State.HARVESTING:
+		var outcome: String = _harvest_system.work_harvest(mouse_id, current_cell, delta_seconds)
+		if outcome != "HARVESTING":
+			_reset_action()
+		return _tick_result(outcome in ["HARVESTING", "HARVEST_COMPLETED"], outcome)
 	if state == State.DIGGING:
-		return _advance_digging(delta_seconds)
+		var outcome := _advance_digging(delta_seconds)
+		if coordinate and outcome.get("completed",false) and not danger_state and carried_item_count==0:
+			await_dispatch = true
+		return outcome
 	if state == State.HAULING:
-		return _advance_hauling()
+		return _advance_hauling(delta_seconds)
 	if state == State.EATING:
 		return _consume_reserved_food()
 	if state == State.RESTING:
@@ -190,6 +211,8 @@ func get_state_name() -> String:
 			return "MOVING"
 		State.DIGGING:
 			return "DIGGING"
+		State.HARVESTING:
+			return "HARVESTING"
 		State.HAULING:
 			return "HAULING"
 		State.EATING:
@@ -323,10 +346,16 @@ func _begin_resting() -> bool:
 		if reservation.ok:
 			_sleep_zone_id = int(reservation.zone_id)
 			rest_target = reservation.cell
+	# Compare the commute with the extra time it takes to sleep on the ground.
+	if _safe_rest_cell(current_cell):
+		var commute: float = maxf(0, _path_service.find_path(current_cell, rest_target).size() - 1) / _move_cells_per_second
+		var rate := 0.75 if rest_target.x >= 0 and _world.get_water_units(rest_target) > 0 else 1.0
+		var saved_time := (_rest_resume_threshold - rest) / _rest_recover_per_second * (1.0 / 0.6 - 1.0 / rate)
+		if rest_target.x < 0 or commute > saved_time:
+			_release_sleeping_occupancy()
+			rest_target = current_cell
 	if rest_target.x < 0:
-		if _home_cell.x < 0 or not _path_service.is_walkable(_home_cell):
-			return false
-		if _path_service.find_path(current_cell, _home_cell).is_empty():
+		if not _safe_rest_cell(_home_cell):
 			return false
 		rest_target = _home_cell
 	current_job_id = "rest:%s" % mouse_id
@@ -337,7 +366,7 @@ func _begin_resting() -> bool:
 	return false
 
 
-func _claim_work() -> Dictionary:
+func _claim_work(coordinate := false) -> Dictionary:
 	if carried_item_count > 0:
 		if _stash_carried_if_possible():
 			pass
@@ -349,20 +378,37 @@ func _claim_work() -> Dictionary:
 		_current_general_job = _job_system.claim_best(mouse_id, current_cell, {"hunger": hunger, "rest": rest})
 		if _current_general_job != null:
 			var pile: ItemPile = _item_system.get_pile(_current_general_job.source_pile_id)
-			if pile == null:
+			var work_only: bool = _current_general_job.item_count == 0 and _current_general_job.source_pile_id < 0
+			if not work_only and pile == null:
 				_job_system.release_worker(mouse_id)
 				_current_general_job = null
 			else:
 				current_job_id = "job:%d" % _current_general_job.job_id
 				_current_priority = _current_general_job.priority
 				_item_reservation_id = _current_general_job.item_reservation_id
-				if _start_travel(pile.cell, ACTION_HAUL_PICKUP):
+				var destination: Vector2i = _current_general_job.target_cell if work_only else pile.cell
+				if _start_travel(destination, ACTION_HAUL_DROPOFF if work_only else ACTION_HAUL_PICKUP):
 					return _tick_result(true, "JOB_CLAIMED")
 				_job_system.mark_unreachable(mouse_id, _current_general_job.job_id)
 				_job_system.release_worker(mouse_id)
 				_reset_action()
-	_current_dig_job = _dig_system.claim_next(mouse_id, current_cell)
+	# A sole starting mouse must still respond to player digs. Gather first
+	# when supplies run low, otherwise use idle capacity after digging.
+	var hungry_colony: bool = _harvest_system != null and _item_system.get_total_count(ItemSystemScript.FOOD) <= 1
+	if hungry_colony and _begin_harvest():
+		return _tick_result(true, "HARVEST_CLAIMED")
+	if coordinate:
+		await_dispatch = true
+		return _tick_result(true, "NO_JOB")
+	return accept_dig(_dig_system.claim_next(mouse_id, current_cell))
+
+
+func accept_dig(job) -> Dictionary:
+	await_dispatch = false
+	_current_dig_job = job
 	if _current_dig_job == null:
+		if _begin_harvest():
+			return _tick_result(true, "HARVEST_CLAIMED")
 		return _tick_result(true, "NO_JOB")
 	current_job_id = "dig:%d" % _current_dig_job.job_id
 	_current_priority = _dig_job_priority
@@ -373,11 +419,40 @@ func _claim_work() -> Dictionary:
 	return _tick_result(true, "JOB_CLAIMED")
 
 
+func _begin_harvest() -> bool:
+	if _harvest_system == null:
+		return false
+	var target: Vector2i = _harvest_system.claim_harvest(mouse_id, current_cell, _path_service, _stability_system)
+	if target.x < 0:
+		return false
+	if not _start_travel(target, ACTION_HARVEST):
+		_harvest_system.release_harvest(mouse_id)
+		return false
+	current_job_id = "harvest:%d" % _world.cell_to_index(target)
+	_current_priority = _dig_job_priority
+	return true
+
+
+func dig_eta(target: Vector2i) -> float:
+	var route = _path_service.find_path(current_cell, target)
+	if route.is_empty():
+		return INF
+	var seconds := 0.0
+	for i in range(1,route.size()):
+		seconds += 1.0 / (_move_cells_per_second * _path_service.speed_factor(route[i-1], route[i], carried_item_count > 0))
+	if state == State.DIGGING and _current_dig_job != null:
+		seconds += (_current_dig_job.required_work - _current_dig_job.completed_work) / _dig_work_per_second
+	return seconds
+
+
 func _advance_movement(delta_seconds: float) -> Dictionary:
 	if _path_service.get_topology_revision() != path_revision:
 		if not _rebuild_path():
 			return _handle_unreachable("TOPOLOGY_REPATH_FAILED")
-	_move_progress += delta_seconds * _move_cells_per_second
+	if _path.is_empty():
+		_set_arrival_state()
+		return _tick_result(true,"OK")
+	_move_progress += delta_seconds * _move_cells_per_second * _path_service.speed_factor(current_cell,_path[0],carried_item_count>0)
 	while _move_progress >= 1.0 and not _path.is_empty():
 		var next_cell: Vector2i = _path[0]
 		if not _path_service.is_walkable(next_cell):
@@ -404,6 +479,9 @@ func _advance_digging(delta_seconds: float) -> Dictionary:
 		_current_dig_job.job_id,
 		delta_seconds * _dig_work_per_second
 	)
+	if result.get("completed", false):
+		last_dig = _current_dig_job.cell
+		continuity = 1.0
 	if result.get("completed", false) or not result.get("ok", false):
 		_reset_action()
 	result["mouse_id"] = mouse_id
@@ -412,7 +490,7 @@ func _advance_digging(delta_seconds: float) -> Dictionary:
 	return result
 
 
-func _advance_hauling() -> Dictionary:
+func _advance_hauling(delta_seconds: float = 0.05) -> Dictionary:
 	if _current_general_job == null:
 		_reset_action()
 		return _tick_result(false, "STALE_JOB")
@@ -430,11 +508,27 @@ func _advance_hauling() -> Dictionary:
 			_cancel_carried_job()
 			return _tick_result(false, "DROPOFF_UNREACHABLE")
 		return _tick_result(true, "ITEM_PICKED_UP")
+	if _current_general_job.job_type == ColonyJobScript.Type.PRODUCE:
+		if _production_system == null:
+			_cancel_carried_job()
+			return _tick_result(false, "PRODUCTION_UNAVAILABLE")
+		var work: Dictionary = _production_system.work(_current_general_job, mouse_id, delta_seconds, carried_item_type, carried_item_count)
+		if not bool(work.ok):
+			_cancel_carried_job()
+			_reset_action()
+			return _tick_result(false, str(work.reason))
+		if bool(work.get("completed", false)):
+			carried_item_type = ""
+			carried_item_count = 0
+			_job_system.complete(mouse_id, _current_general_job.job_id)
+			_reset_action()
+			return _tick_result(true, "PRODUCTION_COMPLETED")
+		return _tick_result(true, str(work.get("reason", "PRODUCING")))
 	if _current_general_job.job_type == ColonyJobScript.Type.ZONE_SETUP:
 		var setup_result: Dictionary = (
 			{"ok": false, "reason_code": "ZONE_SYSTEM_UNAVAILABLE"}
 			if _zone_system == null
-			else _zone_system.apply_setup_material(_current_general_job.zone_id, carried_item_count)
+			else _zone_system.apply_setup_material(_current_general_job.zone_id, carried_item_count, delta_seconds, _item_system)
 		)
 		if not setup_result.ok:
 			_cancel_carried_job()
@@ -442,14 +536,16 @@ func _advance_hauling() -> Dictionary:
 			return _tick_result(false, String(setup_result.reason_code))
 		carried_item_type = ""
 		carried_item_count = 0
+		if bool(setup_result.get("working", false)):
+			return _tick_result(true, "ZONE_SETUP_WORKING")
 		_job_system.complete(mouse_id, _current_general_job.job_id)
 		_reset_action()
-		return _tick_result(true, "ZONE_SETUP_COMPLETED")
+		return _tick_result(true, "ZONE_SETUP_COMPLETED" if setup_result.completed else "ZONE_MATERIAL_DELIVERED")
 	if _current_general_job.job_type == ColonyJobScript.Type.SEAL:
 		var seal_result: Dictionary = (
 			{"ok": false, "reason_code": "SEAL_SYSTEM_UNAVAILABLE"}
 			if _seal_system == null
-			else _seal_system.complete_seal(_current_general_job.action_cell, carried_item_count)
+			else _seal_system.complete_seal(_current_general_job.action_cell, carried_item_count, carried_item_type)
 		)
 		if not seal_result.ok:
 			_cancel_carried_job()
@@ -512,8 +608,22 @@ func _consume_reserved_food() -> Dictionary:
 	return _tick_result(true, "ATE_FOOD")
 
 
+func _safe_rest_cell(cell: Vector2i) -> bool:
+	return _path_service.is_walkable(cell) and _world.has_floor(cell) and not _danger_cells.has(cell) and (
+		_stability_system == null or not _stability_system.is_cell_in_danger_region(cell)
+	)
+
+
 func _advance_rest(delta_seconds: float) -> Dictionary:
-	rest = clampf(rest + _rest_recover_per_second * delta_seconds, 0.0, 1.0)
+	if not _safe_rest_cell(current_cell):
+		_reset_action()
+		return _tick_result(false, "UNSAFE_REST")
+	var efficiency := 0.6
+	if _sleep_zone_id >= 0:
+		var nest = _zone_system.get_zone(_sleep_zone_id)
+		if nest != null and nest.valid and nest.occupant_refs.get(mouse_id) == current_cell:
+			efficiency = 0.75 if _world.get_water_units(current_cell) > 0 else 1.0
+	rest = clampf(rest + efficiency * _rest_recover_per_second * delta_seconds, 0.0, 1.0)
 	needs_changed.emit(mouse_id, hunger, rest)
 	if rest >= _rest_resume_threshold:
 		_reset_action()
@@ -577,6 +687,8 @@ func _set_arrival_state() -> void:
 	match _action_kind:
 		ACTION_DIG:
 			_set_state(State.DIGGING)
+		ACTION_HARVEST:
+			_set_state(State.HARVESTING)
 		ACTION_HAUL_PICKUP, ACTION_HAUL_DROPOFF:
 			_set_state(State.HAULING)
 		ACTION_EAT:
@@ -636,6 +748,8 @@ func _cancel_carried_job() -> void:
 
 
 func _validate_current_action() -> void:
+	if _action_kind == ACTION_HARVEST and not _harvest_system.can_harvest(mouse_id):
+		_reset_action()
 	if _current_dig_job != null and _dig_system.get_job(_current_dig_job.job_id) == null:
 		_reset_action()
 	if _current_general_job != null and _job_system.get_job(_current_general_job.job_id) == null:
@@ -729,7 +843,7 @@ func _select_flee_target(requested: Vector2i) -> Vector2i:
 		for neighbor: Vector2i in _world.get_cardinal_neighbors(current_cell):
 			if _path_service.is_walkable(neighbor) and not _danger_cells.has(neighbor):
 				return neighbor
-	var distances: PackedInt32Array = _path_service.build_distance_field(current_cell, _danger_cells)
+	var distances: PackedInt32Array = _path_service.build_distance_field(current_cell, {} if _danger_cells.has(current_cell) else _danger_cells)
 	var best := Vector2i(-1, -1)
 	var best_distance := 2147483647
 	for index: int in range(distances.size()):
@@ -773,6 +887,8 @@ func _find_route_from_current(target: Vector2i, avoid_danger: bool = false) -> A
 
 
 func _reset_action() -> void:
+	if _action_kind == ACTION_HARVEST and _harvest_system != null:
+		_harvest_system.release_harvest(mouse_id)
 	_release_sleeping_occupancy()
 	_current_dig_job = null
 	_current_general_job = null
@@ -811,3 +927,7 @@ func _tick_result(ok: bool, reason: String) -> Dictionary:
 		"current_job_id": current_job_id,
 		"completed": false,
 	}
+
+
+func configure_production(system) -> void:
+	_production_system = system

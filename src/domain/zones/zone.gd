@@ -5,6 +5,7 @@ enum Type {
 	SLEEPING,
 	STORAGE,
 	FOOD_FORAGE,
+	PRODUCTION,
 }
 
 enum SetupState {
@@ -25,6 +26,9 @@ var connected_to_colony := false
 var occupant_refs: Dictionary = {}
 var storage_refs: Dictionary = {}
 var setup_state: int = SetupState.PENDING
+var is_unit := false
+var dismantling := false
+var setup_work_remaining := 0.0
 var setup_material_required := 1
 var setup_material_delivered := 0
 var dressing_seed := 0
@@ -43,6 +47,8 @@ func get_type_name() -> String:
 			return "SLEEPING"
 		Type.STORAGE:
 			return "STORAGE"
+		Type.PRODUCTION:
+			return "PRODUCTION"
 		Type.FOOD_FORAGE:
 			return "FOOD_FORAGE"
 		_:
@@ -67,6 +73,8 @@ func get_dressing_family() -> String:
 			return "sleeping_nest_proxy"
 		Type.STORAGE:
 			return "storage_pile_proxy"
+		Type.PRODUCTION:
+			return "workbench_proxy"
 		Type.FOOD_FORAGE:
 			return "food_forage_proxy"
 		_:
@@ -84,6 +92,9 @@ func snapshot():
 	copy.connected_to_colony = connected_to_colony
 	copy.occupant_refs = occupant_refs.duplicate(true)
 	copy.storage_refs = storage_refs.duplicate(true)
+	copy.is_unit = is_unit
+	copy.dismantling = dismantling
+	copy.setup_work_remaining = setup_work_remaining
 	copy.setup_state = setup_state
 	copy.setup_material_required = setup_material_required
 	copy.setup_material_delivered = setup_material_delivered

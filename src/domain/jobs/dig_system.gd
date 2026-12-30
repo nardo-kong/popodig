@@ -4,6 +4,7 @@ extends RefCounted
 signal designation_changed(cell: Vector2i, designated: bool)
 signal job_changed(job_id: int, state: int)
 signal cell_excavated(cell: Vector2i)
+signal soil_recovered(cell: Vector2i)
 
 const CellDataScript = preload("res://src/domain/world/cell_data.gd")
 const DigJobScript = preload("res://src/domain/jobs/dig_job.gd")
@@ -30,9 +31,11 @@ var _jobs_by_cell: Dictionary = {}
 var _jobs_by_id: Dictionary = {}
 var _worker_job_ids: Dictionary = {}
 var _next_job_id := 1
+var rescue_origins:Array[Vector2i]=[]
 var _colony_reachable: Dictionary = {}
 var _colony_topology_revision := -1
 var _cached_colony_anchor := Vector2i(-1, -1)
+var _capability_filter: Callable = Callable()
 var _hazard_filter: Callable = Callable()
 
 
@@ -64,14 +67,16 @@ func inspect_designation(cell: Vector2i) -> Dictionary:
 		return {"ok": false, "reason_code": REASON_OUT_OF_BOUNDS, "cell": cell}
 	if _world.is_exterior(cell):
 		return {"ok": false, "reason_code": REASON_NOT_EXCAVATABLE, "cell": cell}
+	if _capability_filter.is_valid() and not bool(_capability_filter.call(cell)):
+		return {"ok": false, "reason_code": "ABILITY_REQUIRED", "cell": cell}
 	if _world.is_protected(cell):
 		return {"ok": false, "reason_code": REASON_PROTECTED_FEATURE, "cell": cell}
 	if not _world.is_solid(cell):
 		return {"ok": false, "reason_code": REASON_NOT_EXCAVATABLE, "cell": cell}
 	if _world.get_dig_state(cell) != CellDataScript.DigState.NONE:
 		return {"ok": false, "reason_code": REASON_ALREADY_DESIGNATED, "cell": cell}
-	for neighbor: Vector2i in _world.get_cardinal_neighbors(cell):
-		if _is_colony_reachable(neighbor) or _jobs_by_cell.has(neighbor):
+	for neighbor: Vector2i in work_sites(cell):
+		if _is_colony_reachable(neighbor) or (_jobs_by_cell.has(neighbor) and _manhattan(cell,neighbor)==1):
 			return {"ok": true, "reason_code": REASON_OK, "cell": cell}
 	return {"ok": false, "reason_code": REASON_NOT_CONNECTED, "cell": cell}
 
@@ -135,14 +140,16 @@ func cancel(cell_values: Array) -> Dictionary:
 	return _cancel_result(ok, reason, cancelled, downstream, rejected)
 
 
-func derive_frontier_jobs(worker_cell: Vector2i) -> Array[DigJob]:
+func derive_frontier_jobs(worker_cell: Vector2i, include_reserved := false) -> Array[DigJob]:
 	var candidates: Array[DigJob] = []
 	if _world == null or _path_service == null or not _path_service.is_walkable(worker_cell):
 		return candidates
 	var distances: PackedInt32Array = _path_service.build_distance_field(worker_cell)
 	for cell: Vector2i in _jobs_by_cell:
 		var job: DigJob = _jobs_by_cell[cell]
-		if job.state != DigJobScript.State.QUEUED:
+		if _capability_filter.is_valid() and not bool(_capability_filter.call(cell)):
+			continue
+		if job.state != DigJobScript.State.QUEUED and not (include_reserved and job.state == DigJobScript.State.RESERVED):
 			continue
 		var work_result := _find_best_work_cell(cell, distances)
 		if not work_result.found:
@@ -177,12 +184,18 @@ func claim_next(worker_id: String, worker_cell: Vector2i):
 	var candidates := derive_frontier_jobs(worker_cell)
 	if candidates.is_empty():
 		return null
-	var selected: DigJob = _jobs_by_id.get(candidates[0].job_id)
+	return reserve_candidate(worker_id, candidates[0])
+
+
+func reserve_candidate(worker_id: String, candidate: DigJob):
+	if _worker_job_ids.has(worker_id):
+		return null
+	var selected: DigJob = _jobs_by_id.get(candidate.job_id)
 	if selected == null or selected.state != DigJobScript.State.QUEUED:
 		return null
 	selected.state = DigJobScript.State.RESERVED
 	selected.worker_id = worker_id
-	selected.work_cell = candidates[0].work_cell
+	selected.work_cell = candidate.work_cell
 	_worker_job_ids[worker_id] = selected.job_id
 	_world.set_dig_state(selected.cell, CellDataScript.DigState.ACTIVE)
 	job_changed.emit(selected.job_id, selected.state)
@@ -200,13 +213,19 @@ func advance_job(worker_id: String, job_id: int, work_amount: float) -> Dictiona
 	if not _world.is_solid(job.cell) or _world.get_dig_state(job.cell) != CellDataScript.DigState.ACTIVE:
 		_remove_job(job.cell, true)
 		return _job_result(false, REASON_STALE_JOB)
-	if not _world.is_traversable(job.work_cell) or _manhattan(job.work_cell, job.cell) != 1:
+	if not _world.is_traversable(job.work_cell) or not work_sites(job.cell).has(job.work_cell) or not _path_service.can_stand_or_climb(job.work_cell):
 		release_worker(worker_id)
 		return _job_result(false, REASON_NOT_FRONTIER, job)
 	job.completed_work = minf(job.required_work, job.completed_work + work_amount)
 	if job.completed_work + 0.00001 < job.required_work:
 		_world.set_dig_progress(job.cell, job.normalized_progress())
 		return _job_result(true, REASON_OK, job, false)
+	var yields_soil: bool = (
+		not _world.is_sealed(job.cell) and not _world.is_rubble(job.cell)
+		and _world.get_material(job.cell) in [
+			CellDataScript.TerrainMaterial.SOFT_SOIL, CellDataScript.TerrainMaterial.LOOSE_SOIL,
+		]
+	)
 	if not _world.complete_excavation_atomic(job.cell):
 		_remove_job(job.cell, true)
 		return _job_result(false, REASON_STALE_JOB)
@@ -216,6 +235,17 @@ func advance_job(worker_id: String, job_id: int, work_amount: float) -> Dictiona
 	_jobs_by_cell.erase(completed_cell)
 	_jobs_by_id.erase(job.job_id)
 	job_changed.emit(job.job_id, job.state)
+	# Removing the footing breaks a contiguous column of placed earth into
+	# recoverable clods. Natural roofs remain the stability system's job.
+	var above := completed_cell + Vector2i.UP
+	while _world.is_backfill(above):
+		_remove_job(above, true)
+		if not _world.set_excavated(above, true):
+			break
+		soil_recovered.emit(above)
+		above += Vector2i.UP
+	if yields_soil:
+		soil_recovered.emit(completed_cell)
 	cell_excavated.emit(completed_cell)
 	return _job_result(true, REASON_OK, job, true)
 
@@ -259,6 +289,8 @@ func get_job(job_id: int):
 
 
 func _validate_excavatable(cell: Vector2i) -> String:
+	if _world.is_in_bounds(cell) and _capability_filter.is_valid() and not bool(_capability_filter.call(cell)):
+		return "ABILITY_REQUIRED"
 	if _world == null or not _world.is_in_bounds(cell):
 		return REASON_OUT_OF_BOUNDS
 	if _world.is_exterior(cell):
@@ -272,8 +304,8 @@ func _validate_excavatable(cell: Vector2i) -> String:
 
 func _selection_has_connection(cells: Array[Vector2i]) -> bool:
 	for cell: Vector2i in cells:
-		for neighbor: Vector2i in _world.get_cardinal_neighbors(cell):
-			if _is_colony_reachable(neighbor) or _jobs_by_cell.has(neighbor):
+		for neighbor: Vector2i in work_sites(cell):
+			if _is_colony_reachable(neighbor) or (_jobs_by_cell.has(neighbor) and _manhattan(cell,neighbor)==1):
 				return true
 	return false
 
@@ -302,7 +334,7 @@ func _find_best_work_cell(target: Vector2i, distances: PackedInt32Array) -> Dict
 	var found := false
 	var best_cell := Vector2i(-1, -1)
 	var best_length := 2147483647
-	for candidate: Vector2i in _world.get_cardinal_neighbors(target):
+	for candidate: Vector2i in work_sites(target):
 		if not _path_service.is_walkable(candidate):
 			continue
 		var candidate_index: int = _world.cell_to_index(candidate)
@@ -320,7 +352,7 @@ func _prune_disconnected_designations() -> Array[Vector2i]:
 	var connected: Dictionary = {}
 	var queue: Array[Vector2i] = []
 	for cell: Vector2i in _jobs_by_cell:
-		for neighbor: Vector2i in _world.get_cardinal_neighbors(cell):
+		for neighbor: Vector2i in work_sites(cell):
 			if _is_colony_reachable(neighbor):
 				connected[cell] = true
 				queue.append(cell)
@@ -356,7 +388,10 @@ func _is_colony_reachable(cell: Vector2i) -> bool:
 		return false
 	var start_cell: Vector2i = start_value
 	_refresh_colony_reachable_cache(start_cell)
-	return _colony_reachable.has(_world.cell_to_index(cell))
+	if _colony_reachable.has(_world.cell_to_index(cell)):return true
+	for p in rescue_origins:
+		if not _path_service.find_path(p,cell).is_empty():return true
+	return false
 
 
 func _refresh_colony_reachable_cache(start_cell: Vector2i) -> void:
@@ -441,3 +476,14 @@ func _job_result(ok: bool, reason: String, job = null, completed: bool = false) 
 		"progress": 0.0 if job == null else job.normalized_progress(),
 		"completed": completed,
 	}
+
+
+func set_capability_filter(filter: Callable) -> void:
+	_capability_filter = filter
+
+func work_sites(target:Vector2i)->Array[Vector2i]:
+	var sites:Array[Vector2i]=_world.get_cardinal_neighbors(target)
+	var gap=target+Vector2i.DOWN
+	if _path_service.grounded and _world.is_traversable(gap) and _world.is_in_bounds(gap+Vector2i.DOWN):
+		sites.append(gap+Vector2i.DOWN)
+	return sites

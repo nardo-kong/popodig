@@ -42,6 +42,11 @@ var _root_signal := PackedByteArray()
 var _zone_ids := PackedInt32Array()
 var _cell_flags := PackedByteArray()
 var _chunks: Dictionary = {}
+var transit := {}
+var _platforms: Dictionary = {}
+var _backfill: Dictionary = {}
+const BRIDGE_SPAN := 6
+const CANTILEVER_SPAN := 2
 
 
 func _init(grid_width: int, grid_height: int, requested_chunk_size: int = 16) -> void:
@@ -152,6 +157,73 @@ func is_solid(cell_coord: Vector2i) -> bool:
 	)
 
 
+func has_platform(cell: Vector2i) -> bool:
+	return _platforms.has(cell)
+
+
+func get_platform_cells() -> Array:
+	return _platforms.keys()
+
+
+func has_floor(cell: Vector2i) -> bool:
+	return is_solid(cell + Vector2i.DOWN) or (has_platform(cell) and platform_supported(cell))
+
+
+# A deck occupies the bottom edge of a walkable cell. Preview can include
+# unbuilt segments, but actual floor checks only see completed decking.
+func platform_supported(cell: Vector2i, planned: Dictionary = {}, removed: Dictionary = {}) -> bool:
+	if is_solid(cell + Vector2i.DOWN) and not removed.has(cell + Vector2i.DOWN):
+		return true
+	var lengths: Array[int] = []
+	for direction: Vector2i in [Vector2i.LEFT, Vector2i.RIGHT]:
+		var distance := -1
+		for step: int in range(1, BRIDGE_SPAN + 1):
+			var neighbor := cell + direction * step
+			if (is_solid(neighbor) and not removed.has(neighbor)) or (is_solid(neighbor + Vector2i.DOWN) and not removed.has(neighbor + Vector2i.DOWN)):
+				distance = step
+				break
+			if removed.has(neighbor) or (not has_platform(neighbor) and not planned.has(neighbor)):
+				break
+		lengths.append(distance)
+	if lengths[0] > 0 and lengths[1] > 0:
+		return lengths[0] + lengths[1] - 1 <= BRIDGE_SPAN
+	return maxi(lengths[0], lengths[1]) in range(1, CANTILEVER_SPAN + 1)
+
+
+func build_platform(cell: Vector2i) -> bool:
+	if not is_traversable(cell) or has_platform(cell):
+		return false
+	_platforms[cell] = true
+	_mark_cell_changed(cell, CHANGE_TERRAIN | CHANGE_PATHING | CHANGE_STABILITY)
+	return true
+
+
+func remove_platform(cell: Vector2i) -> bool:
+	if not _platforms.erase(cell):
+		return false
+	_mark_cell_changed(cell, CHANGE_TERRAIN | CHANGE_PATHING | CHANGE_STABILITY)
+	return true
+
+
+func is_backfill(cell: Vector2i) -> bool:
+	return _backfill.has(cell)
+
+
+func backfill(cell: Vector2i) -> bool:
+	var index := cell_to_index(cell)
+	if not is_traversable(cell) or has_platform(cell) or transit.has(cell) or is_protected(cell) or not is_solid(cell + Vector2i.DOWN):
+		return false
+	if get_water_units(cell) > 0 or get_zone_id(cell) >= 0 or get_zone_id(cell + Vector2i.DOWN) >= 0:
+		return false
+	_terrain[index] = CellDataScript.TerrainMaterial.SOFT_SOIL
+	_hardness[index] = CellDataScript.default_hardness(_terrain[index])
+	_excavated[index] = 0
+	_cell_flags[index] &= ~CELL_FLAG_RUBBLE
+	_backfill[cell] = true
+	_mark_cell_changed(cell, CHANGE_TERRAIN | CHANGE_PATHING | CHANGE_STABILITY)
+	return true
+
+
 func is_sealed(cell_coord: Vector2i) -> bool:
 	var index := cell_to_index(cell_coord)
 	return index >= 0 and (_cell_flags[index] & CELL_FLAG_SEALED) != 0
@@ -244,6 +316,11 @@ func set_excavated(cell_coord: Vector2i, value: bool, allow_protected: bool = fa
 	if _excavated[index] == encoded:
 		return false
 	_excavated[index] = encoded
+	if not value:
+		_platforms.erase(cell_coord)
+		transit.erase(cell_coord)
+	else:
+		_backfill.erase(cell_coord)
 	if value:
 		_cell_flags[index] &= ~CELL_FLAG_RUBBLE
 	_mark_cell_changed(cell_coord, CHANGE_TERRAIN | CHANGE_PATHING | CHANGE_STABILITY)
@@ -489,7 +566,8 @@ func complete_excavation_atomic(cell_coord: Vector2i) -> bool:
 		return false
 	if _dig_state[index] == CellDataScript.DigState.NONE:
 		return false
-	_cell_flags[index] &= ~CELL_FLAG_REINFORCED
+	_cell_flags[index] &= ~(CELL_FLAG_REINFORCED | CELL_FLAG_RUBBLE)
+	_backfill.erase(cell_coord)
 	_excavated[index] = 1
 	_dig_state[index] = CellDataScript.DigState.NONE
 	_dig_progress[index] = 0.0
@@ -692,6 +770,10 @@ func to_save_data() -> Dictionary:
 			"feature_ids": _encode_rle_int(_feature_ids),
 		},
 		"dig_progress": _encode_sparse_float(_dig_progress),
+		"ladders": transit.keys().filter(func(p):return transit[p]=="LADDER").map(cell_to_index),
+		"lifts": transit.keys().filter(func(p):return transit[p]=="LIFT").map(cell_to_index),
+		"platforms": _platforms.keys().map(cell_to_index),
+		"backfill": _backfill.keys().map(cell_to_index),
 	}
 
 
@@ -710,6 +792,27 @@ func apply_save_data(data: Dictionary) -> Dictionary:
 	var feature_result := _decode_rle_int(rle.get("feature_ids", []), width * height)
 	if not feature_result.ok:
 		return feature_result
+	var structures := {"platforms": {}, "backfill": {}, "ladders": {}, "lifts": {}}
+	for key: String in structures:
+		if data.get(key, []) is not Array:
+			return {"ok": false, "error": "invalid structure list"}
+		for raw: Variant in data.get(key, []):
+			if (raw is not int and raw is not float) or int(raw) != raw or int(raw) < 0 or int(raw) >= width * height:
+				return {"ok": false, "error": "invalid structure cell"}
+			var index := int(raw)
+			var cell := index_to_cell(index)
+			if structures[key].has(cell) or (decoded.excavated[index] == 1) != (key != "backfill"):
+				return {"ok": false, "error": "structure conflicts with terrain"}
+			structures[key][cell] = true
+	var restored := {}
+	for key in ["ladders","lifts"]:
+		for p in structures[key]:
+			if restored.has(p) or structures.platforms.has(p):
+				return {"ok":false,"error":"overlapping transport"}
+			restored[p] = "LADDER" if key=="ladders" else "LIFT"
+	transit=restored
+	_platforms = structures.platforms
+	_backfill = structures.backfill
 	_terrain = decoded.terrain
 	_excavated = decoded.excavated
 	_cell_flags = decoded.flags
@@ -825,3 +928,23 @@ func _decode_sparse_float(encoded: Array, target: PackedFloat32Array) -> Diction
 			return {"ok": false, "error": "sparse float index out of range", "values": values}
 		values[index] = float(entry[1])
 	return {"ok": true, "error": "", "values": values}
+
+func set_transit(p: Vector2i, kind: String) -> bool:
+	if kind.is_empty():
+		if not transit.erase(p):return false
+	else:
+		if kind not in ["LADDER","LIFT"] or not is_traversable(p) or transit.has(p) or has_platform(p):return false
+		transit[p]=kind
+	_mark_cell_changed(p,CHANGE_TERRAIN|CHANGE_PATHING)
+	return true
+
+# Isolated terrain for route previews. Never attach live listeners to this grid.
+func forecast_copy():
+	var copy = get_script().new(width,height,chunk_size)
+	copy.metadata = metadata.duplicate()
+	for key in ["_terrain","_excavated","_cell_flags","_feature_ids","_water_units","_zone_ids","_dig_state"]:
+		copy.set(key,get(key).duplicate())
+	copy._platforms=_platforms.duplicate()
+	copy._backfill=_backfill.duplicate()
+	copy.transit=transit.duplicate()
+	return copy
