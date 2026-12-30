@@ -462,6 +462,8 @@ func _ready() -> void:
 		_paused=true
 		planner.message("屋頂有坍塌風險，已暫停  ·  6 立柱  ·  空白鍵繼續")
 	_reveal_connected_caves()
+	if _loaded_from_save and _has_user_argument("--preview-rescue"):
+		planner.call_deferred("preview_on_load")
 	get_tree().auto_accept_quit = false
 	if _has_user_argument("--verify-playtest"):
 		_verify_playtest.call_deferred()
@@ -1365,6 +1367,7 @@ func _set_command_feedback(result: Dictionary) -> void:
 	if not rejected.is_empty():
 		reason = String(rejected[0].get("reason_code", reason))
 	_last_feedback = _reason_text(reason)
+	if reason=="NOT_CONNECTED_TO_EXCAVATED" and planner!=null:planner.message(_last_feedback)
 
 
 func _refresh_hovered_cell() -> void:
@@ -2450,7 +2453,7 @@ func _reason_text(reason_code: String) -> String:
 		"NOT_CONTIGUOUS":
 			return tr("reason.NOT_CONTIGUOUS")
 		"NOT_CONNECTED_TO_EXCAVATED":
-			return tr("reason.NOT_CONNECTED_TO_EXCAVATED")
+			return "鼠鼠沒有可站穩的工作位。從身旁挖，或按 R 預覽救援。" if zh else "No reachable foothold. Dig beside a mouse or press R for rescue."
 		"NOT_DESIGNATED":
 			return tr("reason.NOT_DESIGNATED")
 		"NOT_OPEN":
@@ -2523,6 +2526,7 @@ func _is_zone_tool() -> bool:
 
 
 func _tool_name() -> String:
+	if planner!=null and not planner.mode.is_empty():return planner.plan.Names[planner.mode]
 	match _current_tool:
 		Tool.SOIL, Tool.PLATFORM:
 			return _earth_name(_current_tool == Tool.SOIL)

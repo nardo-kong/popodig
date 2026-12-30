@@ -107,7 +107,7 @@ func configure(
 		_water_system.configure(_world, feature_registry, _signal_system, _dig_system, _balance)
 		_water_system.reservoir_breached.connect(_on_reservoir_breached)
 		_water_system.danger_cleared.connect(recover_from_danger)
-	_seal_system.configure(_world, _water_system, _item_system, _dig_system)
+	_seal_system.configure(_world, _water_system, _item_system, _dig_system, feature_registry)
 	_seal_system.set_occupancy_filter(_mouse_at_cell)
 	var stability_balance: Dictionary = _balance.get("stability", {})
 	_item_damage_fraction = clampf(float(stability_balance.get("item_damage_fraction", 0.25)), 0.0, 1.0)
@@ -158,10 +158,7 @@ func fixed_tick(delta_seconds: float) -> Array[Dictionary]:
 				worker.trigger_danger(_stability_system.impact_cells.keys())
 	if _gravity_dirty and _path_service.grounded:
 		_settle_unsupported()
-	if _path_service.grounded and _dig_system!=null:
-		_dig_system.rescue_origins.clear()
-		for worker in _mice:
-			if not _is_reachable_from_colony(worker.current_cell):_dig_system.rescue_origins.append(worker.current_cell)
+	_refresh_rescue_origins()
 	_synchronize_zone_state()
 	if _discovery_system != null:
 		_discovery_system.fixed_tick(delta_seconds)
@@ -577,6 +574,9 @@ func _enqueue_seal_jobs() -> void:
 		for pile: ItemPile in _item_system.get_piles():
 			if pile.item_type != request.material_type or pile.available_count() < int(request.material_required):
 				continue
+			# A pile stranded on the other side cannot supply this job.
+			if not _mice.any(func(worker):return _path_service.is_reachable(worker.current_cell, pile.cell)):
+				continue
 			var work_sites: Array[Vector2i] = _world.get_cardinal_neighbors(seal_cell)
 			if request.get("kind", "") in ["PLATFORM","LADDER","LIFT"]:
 				work_sites.append(seal_cell)
@@ -864,6 +864,14 @@ func _has_source_job(pile_id: int) -> bool:
 	return false
 
 
+func _refresh_rescue_origins() -> void:
+	if not _path_service.grounded or _dig_system==null:return
+	_dig_system.rescue_origins.clear()
+	for worker in _mice:
+		if not _is_reachable_from_colony(worker.current_cell):
+			_dig_system.rescue_origins.append(worker.current_cell)
+
+
 func _is_reachable_from_colony(cell: Vector2i) -> bool:
 	var topology_revision: int = _path_service.get_topology_revision()
 	if _colony_distance_revision != topology_revision:
@@ -983,6 +991,7 @@ func apply_save_data(data: Dictionary) -> Dictionary:
 		mouse.rest = float(entry.rest)
 		mouse.carried_item_type = String(entry.carried_item_type)
 		mouse.carried_item_count = int(entry.carried_item_count)
+	_refresh_rescue_origins()
 	return {"ok": true, "error": ""}
 
 

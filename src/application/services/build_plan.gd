@@ -14,6 +14,11 @@ var blocked=""
 func line(kind, cells):
 	return {"kind":kind,"cells":cells.duplicate()}
 
+func _worker_reaches(path, origins, cell):
+	for start in origins:
+		if path.is_reachable(start,cell):return true
+	return false
+
 func describe(steps):
 	costs={}
 	error=""
@@ -23,6 +28,7 @@ func describe(steps):
 	var path=GridPathService.new()
 	path.configure(w,{"pathfinding":{"grounded_movement":true}})
 	var origin=w.metadata.start_cell
+	var origins=game.colony_simulation.get_mice().map(func(m):return m.current_cell)
 	var used={}
 	var units=game.colony_simulation.get_zone_system()
 	var impact=[]
@@ -60,6 +66,9 @@ func describe(steps):
 			entry.anchors=anchors
 			costs.GENERAL_MATERIAL=costs.get("GENERAL_MATERIAL",0)+anchors.size()*units.UNIT_COST[type]
 			continue
+		if k=="LIFT" and game.colony_simulation.get_capabilities().level<1:
+			error="升降機需先升級加固工具，每格另需 1 金屬"
+			return
 		var planned={}
 		for p in cells:planned[p]=true
 		for p in cells:
@@ -73,7 +82,7 @@ func describe(steps):
 				var ok=false
 				for pos in w.get_cardinal_neighbors(p)+[p+Vector2i(0,2)]:
 					if pos.y==p.y+2 and not w.is_traversable(p+Vector2i.DOWN):continue
-					if not path.find_path(origin,pos).is_empty():ok=true;break
+					if _worker_reaches(path,origins,pos):ok=true;break
 				if not ok:
 					error="無可達工作位，請先規劃梯子或平台"
 					return
@@ -84,14 +93,22 @@ func describe(steps):
 					error="施工需要空格"
 					return
 				var buildable=false
-				for near in w.get_cardinal_neighbors(p)+[p]:
+				var sites=w.get_cardinal_neighbors(p)
+				if k=="SOIL":sites.sort_custom(func(a,b):return w.has_floor(a) and not w.has_floor(b))
+				for near in sites+[p]:
 					if near==p and k=="SOIL":continue
-					if not path.find_path(origin,near).is_empty():buildable=true;break
+					if not _worker_reaches(path,origins,near):continue
+					if k=="SOIL" and origins.has(p):
+						if not path.is_reachable(p,near):continue
+						for i in origins.size():
+							if origins[i]==p:origins[i]=near
+					buildable=true
+					break
 				if not buildable:
-					error="施工位置無法到達，請從通道邊緣開始"
+					error="鼠鼠碰不到這格，請從牠身旁或可站穩的井口開始"
 					return
 				if k=="SOIL":
-					if w.get_feature_id(p)>=0 or not w.backfill(p):
+					if game.seal_system.blocks_backfill(p) or not w.backfill(p):
 						error="泥階須從穩固地面逐層向上填"
 						return
 				elif k=="PLATFORM":
@@ -100,9 +117,6 @@ func describe(steps):
 						return
 					w.build_platform(p)
 				else:
-					if k=="LIFT" and game.colony_simulation.get_capabilities().level<1:
-						error="升降機需先升級加固工具"
-						return
 					w.set_transit(p,k)
 				var resource=Costs[k]
 				costs[resource]=costs.get(resource,0)+1
@@ -112,8 +126,8 @@ func describe(steps):
 			error="後續施工會切斷房間通路或承托"
 			return
 	if game.colony_simulation.removal_impact(impact).danger:warning="可能損毀設施或中斷路線"
-	for m in game.colony_simulation.get_mice():
-		if path.find_path(m.current_cell,path.landing(origin,true)).is_empty():
+	for start in origins:
+		if path.find_path(start,path.landing(origin,true)).is_empty():
 			warning="有鼠鼠可能無法回家"
 
 func preview(p):

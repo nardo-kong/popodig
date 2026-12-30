@@ -27,7 +27,17 @@ var _next_request_id := 1
 var _completed_count := 0
 
 
-func configure(world_grid, water_system = null, item_system = null, dig_system = null) -> void:
+var _features
+
+func blocks_backfill(cell: Vector2i) -> bool:
+	var id: int = _world.get_feature_id(cell)
+	if id < 0:return false
+	var feature = _features.get_feature(id) if _features != null else null
+	# Empty cavern volume is not a resource, even when its feature id persists.
+	return feature == null or feature.type_id != "natural_cavity"
+
+func configure(world_grid, water_system = null, item_system = null, dig_system = null, features = null) -> void:
+	_features = features
 	if _dig != null and _dig.soil_recovered.is_connected(_recover_soil):
 		_dig.soil_recovered.disconnect(_recover_soil)
 	_items = item_system
@@ -100,7 +110,7 @@ func preview_build(kind: String, cells: Array) -> Dictionary:
 			return result
 		if planned.has(cell) or _world.is_protected(cell) or _world.has_platform(cell):
 			return result
-		if kind == "SOIL" and (_world.get_zone_id(cell) >= 0 or _world.get_zone_id(cell + Vector2i.DOWN) >= 0 or _world.get_feature_id(cell) >= 0):
+		if kind == "SOIL" and (_world.get_zone_id(cell) >= 0 or _world.get_zone_id(cell + Vector2i.DOWN) >= 0 or blocks_backfill(cell)):
 			result.reason_code = "OCCUPIED"
 			return result
 		planned[cell] = true

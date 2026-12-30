@@ -63,7 +63,18 @@ func run():
 	print("PLAN PASS")
 	var lift=h+Vector2i(-2,2)
 	s.colony_simulation.add_item_pile("METAL",h+Vector2i(-1,2),1)
-	assert(s.seal_system.request_build("LIFT",[lift]).ok)
+	s.planner.select("LIFT")
+	var click=InputEventMouseButton.new()
+	click.button_index=MOUSE_BUTTON_LEFT
+	click.position=s.world_view.get_global_transform_with_canvas()*(Vector2(lift)*16+Vector2(8,8))
+	for level in [0,1]:
+		s.colony_simulation.get_capabilities().level=level
+		click.pressed=true
+		assert(s.planner.handle(click))
+		click.pressed=false
+		assert(s.planner.handle(click))
+		assert(s.seal_system.has_request(lift)==(level==1))
+		if level==0:assert("加固工具" in s.planner.report.text)
 	for i in 350:s.colony_simulation.fixed_tick(.05)
 	assert(s.world_grid.transit.get(lift)=="LIFT")
 	assert(s.path_service.speed_factor(lift,lift+Vector2i.UP,true)>1)
@@ -79,7 +90,18 @@ func run():
 	s.colony_simulation.fixed_tick(.05)
 	assert(s.dig_system.rescue_origins.has(deep))
 	assert(s.dig_system.inspect_designation(deep+Vector2i.LEFT).ok)
-	assert(s.seal_system.request_build("LADDER",[h+Vector2i(-3,2),h+Vector2i(-3,3)]).ok)
+	s.planner.select("LADDER")
+	var top=h+Vector2i(-3,2)
+	click.position=s.world_view.get_global_transform_with_canvas()*(Vector2(top)*16+Vector2(8,8))
+	click.pressed=true
+	assert(s.planner.handle(click))
+	var drag=InputEventMouseMotion.new()
+	drag.position=s.world_view.get_global_transform_with_canvas()*(Vector2(top+Vector2i(1,1))*16+Vector2(8,8))
+	assert(s.planner.handle(drag))
+	assert(s.planner.stroke==[top,top+Vector2i.DOWN])
+	click.pressed=false
+	assert(s.planner.handle(click))
+	assert(s.seal_system.has_request(top) and s.seal_system.has_request(top+Vector2i.DOWN))
 	for i in 550:s.colony_simulation.fixed_tick(.05)
 	print("RESCUE ",s.world_grid.transit," ",s.dig_system.rescue_origins)
 	assert(not s.dig_system.rescue_origins.has(deep))

@@ -9,6 +9,7 @@ var suggested := Vector2i(-1,-1)
 var game
 var plan=preload("res://src/application/services/build_plan.gd").new()
 var active=false
+var rescue_preview=false
 var prior=false
 var mode=""
 var stroke=[]
@@ -85,9 +86,14 @@ func cycle_post():
 	refresh()
 
 func select(kind):
+	stroke=[]
+	hint_time=0.0
 	mode=""
 	game._set_tool(game.Tool.DIG if kind=="DIG" else game.Tool.SOIL if kind=="SOIL" else game.Tool.PLATFORM)
-	if kind in ["LADDER","LIFT"]:mode=kind
+	if kind in ["LADDER","LIFT"]:
+		mode=kind
+		if kind=="LIFT" and game.colony_simulation.get_capabilities().level<1:
+			message("升降機尚未解鎖，請先升級加固工具 · J 木梯 / 8 泥階")
 	last=[]
 	refresh()
 
@@ -97,6 +103,7 @@ func current():
 	return {game.Tool.DIG:"DIG",game.Tool.SOIL:"SOIL",game.Tool.PLATFORM:"PLATFORM"}.get(game._current_tool,"")
 
 func toggle():
+	rescue_preview=false
 	if active:
 		active=false
 		game._paused=prior
@@ -122,6 +129,7 @@ func stop_queue():
 	message("停止後續工程，已派發的工作保留")
 
 func undo():
+	rescue_preview=false
 	if not plan.draft.is_empty():plan.draft.pop_back()
 	plan.describe(plan.draft)
 	last=[]
@@ -130,7 +138,7 @@ func undo():
 func confirm():
 	if active and plan.commit():
 		toggle()
-		message("已確認施工，鼠鼠會依次執行")
+		message("已排程 · 空白鍵繼續施工" if game._paused else "已確認施工，鼠鼠會依次執行")
 	refresh()
 
 func message(text):
@@ -138,12 +146,29 @@ func message(text):
 	hint_time=3.0
 	refresh()
 
+func preview_on_load():
+	game.world_view.get_node("FogOfWar")._recompute()
+	_process(0.0)
+	if not trapped.is_empty():locate()
+
 func locate():
 	if trapped.is_empty():return
 	var p=trapped[0]
 	game.world_camera.focus_cell(p,16)
+	if active or not plan.queue.is_empty():return
+	var steps=preload("res://src/application/services/rescue_plan.gd").new().suggest(game,plan,trapped)
+	if not steps.is_empty():
+		toggle()
+		select("SOIL")
+		rescue_preview=true
+		plan.draft=steps
+		plan.describe(steps)
+		game.world_camera.focus_cell(steps[0].cells[0],16)
+		refresh()
+		return
+	plan.describe([])
 	select("LADDER")
-	message("由可達的井口向下拉木梯，或按 1 從側面挖通")
+	message("未找到短泥階路線 · 有建材可搭木梯，或按 1 從鼠鼠身旁挖側路")
 
 func handle(e):
 	if e is InputEventKey and e.pressed and not e.echo:
@@ -163,7 +188,12 @@ func handle(e):
 	if e is InputEventMouseMotion and not stroke.is_empty():
 		var p=game._viewport_position_to_cell(e.position)
 		if not game.world_grid.is_in_bounds(p):return true
-		if game._is_zone_tool() and mode.is_empty():
+		if not mode.is_empty():
+			var start=stroke[0]
+			stroke=[start]
+			var dy=signi(p.y-start.y)
+			for i in absi(p.y-start.y):stroke.append(start+Vector2i(0,dy*(i+1)))
+		elif game._is_zone_tool() and mode.is_empty():
 			var a=stroke[0]
 			stroke=[a]
 			for y in range(mini(a.y,p.y),maxi(a.y,p.y)+1):
@@ -188,8 +218,14 @@ func handle(e):
 	elif not stroke.is_empty():
 		var k=current()
 		if not k.is_empty():
+			if not mode.is_empty() and stroke.size()>1:
+				# Accept a stroke drawn towards the accessible end as well.
+				var forward=plan.line(k,stroke)
+				plan.describe(plan.draft+[forward] if active else [forward])
+				if not plan.error.is_empty():stroke.reverse()
 			var entry=plan.line(k,stroke)
 			if active:
+				rescue_preview=false
 				plan.draft.append(entry)
 				plan.describe(plan.draft)
 			else:
@@ -197,10 +233,25 @@ func handle(e):
 				if not plan.error.is_empty():message(plan.error)
 				else:
 					var result=game.seal_system.request_build(k,stroke)
-					message("已安排施工" if result.ok else "無法施工，請檢查空位")
+					message(_supply_hint(k,stroke) if result.ok else "施工需要已挖開且未被佔用的空格")
 		stroke=[]
 	refresh()
 	return true
+
+func _supply_hint(kind,cells):
+	var id=plan.Costs[kind]
+	var paths=game.path_service
+	var stock=0
+	for pile in game.colony_simulation.get_item_system().get_piles():
+		if pile.item_type!=id:continue
+		if not game.colony_simulation.get_mice().any(func(m):return paths.is_reachable(m.current_cell,pile.cell)):continue
+		for pos in game.world_grid.get_cardinal_neighbors(cells[0])+[cells[0]]:
+			if paths.is_reachable(pile.cell,pos):
+				stock+=pile.available_count()
+				break
+	var msg="已排程 · 可運到井口的%s %d / %d"%[ResourceVisuals.title(id,"zh"),stock,cells.size()]
+	if stock<cells.size():msg+=" · 等待供料，受困可按 R 預覽泥階"
+	return msg
 
 func _process(dt):
 	if not game._paused: elapsed+=dt
@@ -263,7 +314,8 @@ func refresh():
 	for i in [6,7]:bar.get_child(i).visible=active
 	bar.get_child(0).text="Esc  取消" if active else "P  規劃"
 	bar.get_child(9).visible=not plan.queue.is_empty()
-	rescue.visible=not trapped.is_empty()
+	rescue.visible=not trapped.is_empty() and not active
+	rescue.text="R 救援"
 	apply.disabled=plan.draft.is_empty() or not plan.error.is_empty()
 	var msg=plan.Names.get(k,"施工")
 	if active:
@@ -274,10 +326,13 @@ func refresh():
 		msg+=plan.error if not plan.error.is_empty() else plan.warning if not plan.warning.is_empty() else "2 睡窩   3 倉儲   4 覓食   7 工坊   ·   需求 / 庫存"
 	elif hint_time>0:msg=hint
 	elif not plan.queue.is_empty():msg="施工剩餘 %d 筆  "%plan.queue.size()+plan.blocked
-	elif not trapped.is_empty():msg="%d 隻鼠鼠求救   ·   R 定位，接通梯子或挖救援通道"%trapped.size()
+	elif not mode.is_empty():
+		if k=="LIFT" and game.colony_simulation.get_capabilities().level<1:msg+=" · 未解鎖，需加固工具"
+		else:msg+=" · 每格 "+("1 金屬" if k=="LIFT" else "1 建材")+" · 從可達處上下拖建"
+		if not trapped.is_empty():msg+=" · R 救援"
+	elif not trapped.is_empty():msg="%d 隻鼠鼠沒有回家路線 · R 預覽泥階救援，或按 1 挖側路"%trapped.size()
 	elif not plan.warning.is_empty():msg=plan.warning
 	elif not plan.route.is_empty():msg="青點為預計站位   ·   路程 %d 格   ·   向上可挖兩格"%(plan.route.size()-1)
-	elif not mode.is_empty():msg+="  ·  每格 "+("1 金屬，需加固工具" if k=="LIFT" else "1 建材")+"   左鍵拖建   右鍵拆除"
 	else:msg+="   ·   徒手攀爬 2 格   /   向上挖 2 格   /   按 P 暫停規劃"
 	if game._current_tool==game.Tool.REINFORCE and hint_time<=0:
 		var count=game.colony_simulation.get_item_system().get_total_count(MATERIALS[post_index])
@@ -289,6 +344,8 @@ func refresh():
 		if forecast.level==3 and game.colony_simulation.get_stability_system()._deadlines.has(forecast.weak):
 			text+="  %d 秒"%ceili(game.colony_simulation.get_stability_system()._deadlines[forecast.weak])
 		msg=text+("   |   "+msg if active or not plan.warning.is_empty() else "")
+	if rescue_preview and plan.error.is_empty():
+		msg="救援預覽 · 使用 %d 泥土鋪回家路線 · Enter 確認 / Esc 取消"%plan.draft.size()
 	report.text=msg
 	var size=panel.get_combined_minimum_size()
 	panel.size=size
@@ -343,6 +400,15 @@ func _draw():
 			draw_line(c+Vector2(0,-2),c+Vector2(0,1),Color("311500"),1.0)
 			draw_circle(c+Vector2(0,2.5),.65,Color("311500"))
 
+	if not mode.is_empty() and stroke.is_empty() and game._has_pointer_event and get_viewport().gui_get_hovered_control()==null:
+		var cell=game._mouse_cell()
+		if game.world_grid.is_in_bounds(cell) and fog.distance_to_frontier(cell)<=1:
+			var ok=game.seal_system.preview_build(mode,[cell]).ok and (mode!="LIFT" or game.colony_simulation.get_capabilities().level>=1)
+			var tint=Color("f2bc72") if ok else Color("dc7461")
+			var corner=Vector2(cell)*16
+			draw_rect(Rect2(corner+Vector2.ONE,Vector2(14,14)),tint,false,.5)
+			for x in [4,12]:draw_line(corner+Vector2(x,2),corner+Vector2(x,14),tint,.8)
+			for y in [4,8,12]:draw_line(corner+Vector2(4,y),corner+Vector2(12,y),tint,.8)
 	for entry in plan.draft+plan.queue+[plan.line(current(),stroke)]:
 		var tone=Color("f3b458") if entry.kind=="DIG" else Color("7bcde6") if entry.kind.is_valid_int() else Color("89ddab")
 		for p in entry.cells:
