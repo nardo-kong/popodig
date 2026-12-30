@@ -314,12 +314,12 @@ func _draw():
 		var start=Vector2(suggested)*16+Vector2(8,0)
 		var end=Vector2(system.post_foot(suggested))*16+Vector2(8,16)
 		draw_dashed_line(start,end,Color("ffdf75"),1.6,3.0)
-	if not forecast.is_empty():
+	if not forecast.is_empty() and (forecast.level>0 or active or game._current_tool==game.Tool.REINFORCE):
 		var tone=Color(["9fdda7","f6ce72","ff9852","ff6950"][forecast.level])
 		for p in forecast.cells:
 			if fog.distance_to_frontier(p)>1:continue
 			var pt=Vector2(p)*16
-			draw_rect(Rect2(pt,Vector2(16,2)),tone)
+			draw_rect(Rect2(pt,Vector2(16,1)),Color(tone,.78))
 		for anchor in forecast.anchors:
 			if fog.distance_to_frontier(anchor)<=1:draw_circle(Vector2(anchor)*16+Vector2(8,14),2.2,Color("95efc7"))
 		if forecast.level>0 and fog.distance_to_frontier(forecast.weak)<=1:

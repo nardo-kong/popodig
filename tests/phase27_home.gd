@@ -99,5 +99,24 @@ func run():
 		assert(f.metadata.food_reserve_units==1)
 		crops+=1
 	assert(crops==2)
+	# A removed living root may still have reserves in the feature registry.
+	var source=h+Vector2i(-8,6)
+	var site=source+Vector2i.RIGHT
+	var roots=s.root_feature_system
+	assert(zones.confirm_units(Zone.Type.FOOD_FORAGE,[site,site+Vector2i.UP],[site],roots).ok)
+	s.world_view.get_node("FogOfWar")._recompute()
+	print("FORAGE ",s._tool_tip(site))
+	assert("7 秒" in s._tool_tip(site).body)
+	var crop=life.registry.get_feature(life.world.get_feature_id(source))
+	crop.metadata.food_reserve_units=0
+	assert("55 秒" in s._tool_tip(site).action)
+	crop.metadata.food_reserve_units=5
+	life.world.set_water_units(site,1)
+	assert("積水" in s._tool_tip(site).body)
+	life.world.set_water_units(site,0)
+	life.world.set_excavated(source,true)
+	assert(s._tool_tip(source).kind!="root")
+	assert("左邊" in s._tool_tip(site).body and "挖空" in s._tool_tip(site).body)
+	assert(not s.seal_system.preview_build("SOIL",[source]).ok)
 	print("HOME27 PASS")
 	quit()

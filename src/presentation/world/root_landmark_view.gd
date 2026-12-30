@@ -40,10 +40,11 @@ func _draw() -> void:
 			draw_rect(rect, Color("b3e18e"), false, 1.0)
 			draw_line(Vector2(rect.position.x, rect.end.y), rect.end, Color("e4f7ae"), 2.0)
 	for feature in registry.get_features("root_cluster"):
-		if feature.hidden:
+		# The home scene paints its own hanging roots and mushroom caps.
+		if feature.hidden or feature.metadata.has("crop") or feature.get_meta("hanging", false):
 			continue
 		for cell: Vector2i in feature.cells:
-			if fog.distance_to_frontier(cell) <= 1:
+			if fog.distance_to_frontier(cell) <= 1 and (_roots == null or _roots._world.is_solid(cell)):
 				var center := (Vector2(cell) + Vector2.ONE * 0.5) * cell_size
 				draw_texture_rect(ResourceVisuals.texture("ROOT"), ResourceVisuals.fitted_rect("ROOT", center, 22.0), false)
 				break

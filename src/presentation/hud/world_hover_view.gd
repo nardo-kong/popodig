@@ -16,10 +16,12 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	custom_minimum_size.x = 300
 	var style := StyleBoxFlat.new()
-	style.bg_color = Color("211c18")
-	style.border_color = Color("bfa476")
+	style.bg_color = Color("301d14f5")
+	style.border_color = Color("a36d40")
 	style.set_border_width_all(1)
-	style.set_corner_radius_all(5)
+	style.set_corner_radius_all(9)
+	style.shadow_size=5
+	style.shadow_color=Color("14090777")
 	style.set_content_margin_all(12)
 	add_theme_stylebox_override("panel", style)
 	var rows := VBoxContainer.new()
@@ -38,8 +40,10 @@ func _ready() -> void:
 	_glyph = ClueIcon.new()
 	heading.add_child(_glyph)
 	_title = _label(heading, 17)
+	_title.add_theme_color_override("font_color",Color("ffdb92"))
 	_title.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_body = _label(rows, 14)
+	_body.add_theme_color_override("font_color",Color("ffedd4"))
 	_action = _label(rows, 14)
 	_action.add_theme_color_override("font_color", Color("e1c993"))
 	visible = false

@@ -21,6 +21,19 @@ var motes=Node2D.new()
 
 func setup(game, cave_mode):
 	s=game
+	var ui=game.get_node("UI/Root")
+	var skin=ui.theme.duplicate() if ui.theme else Theme.new()
+	for state in ["normal","hover","pressed","disabled","focus"]:
+		var style=StyleBoxFlat.new()
+		style.bg_color=Color({"normal":"42291ce6","hover":"724424","pressed":"8a532b","disabled":"30221a99","focus":"00000000"}[state])
+		style.border_color=Color("d59754" if state=="focus" else "aa714178")
+		style.set_border_width_all(1)
+		style.set_corner_radius_all(5)
+		style.set_content_margin_all(4)
+		skin.set_stylebox(state,"Button",style)
+	for role in ["font_color","font_hover_color","font_pressed_color","font_focus_color"]:
+		skin.set_color(role,"Button",Color("ffdfac" if role=="font_color" else "fff1c8"))
+	ui.theme=skin
 	w=s.world_grid
 	h=w.metadata.start_cell
 	zones=s.colony_simulation.get_zone_system()
@@ -29,6 +42,7 @@ func setup(game, cave_mode):
 		sheet("life",3)
 		sheet("keepsakes",4)
 	s.zone_overlay_view.artwork=sprites
+	s.zone_overlay_view.roots=game.root_feature_system
 	MouseView.poses=sprites
 	if not cave_mode:
 		for unused in [art,motes,goal,info]:unused.free()
@@ -40,14 +54,17 @@ func setup(game, cave_mode):
 	art.position=Vector2(h*16)+Vector2(8,8)
 	art.z_index=3
 	lamp()
-	prop("world0",-16,70,18,true)
+	var tap=w.get_feature_id(h+Vector2i(-1,4))
+	var feature=s.worldgen_result.feature_registry.get_feature(tap)
+	if feature!=null and feature.type_id=="root_cluster":feature.set_meta("hanging",true)
+	prop("world0",-16,71,21,true)
 	root_sprite=art.get_child(-1)
 	prop("world1",112,104,16)
 	mushroom=art.get_child(-1)
-	light_at(-65,10,62,"ffb36c",0.34)
+	light_at(-67,-18,53,"ffa14b",0.22)
 	fire=art.get_child(-1)
-	light_at(116,98,48,"46ffed",0.77)
-	light_at(-73,90,44,"ffb778",0.32)
+	light_at(132,107,35,"6ee1cc",0.14)
+	light_at(-73,90,44,"ffb778",0.16)
 	art.add_child(motes)
 	motes.draw.connect(particles)
 	s.world_camera.max_zoom=8.0
@@ -58,7 +75,7 @@ func setup(game, cave_mode):
 	for l in [info,goal]:
 		l.mouse_filter=Control.MOUSE_FILTER_IGNORE
 		var bg=StyleBoxFlat.new()
-		bg.bg_color=Color("170f0acd")
+		bg.bg_color=Color("2a180fdf")
 		bg.set_corner_radius_all(5)
 		bg.content_margin_left=9
 		bg.content_margin_right=9
@@ -69,7 +86,7 @@ func setup(game, cave_mode):
 		l.add_theme_font_size_override("font_size",16)
 		hud.add_child(l)
 	info.position=Vector2(24,18)
-	goal.position=Vector2(24,44)
+	goal.position=Vector2(24,46)
 	s._time_controls.offset_right=-15
 	s._time_controls.offset_left=-395
 	s._development_view.visible=false
@@ -145,12 +162,15 @@ func _input(e):
 func _process(dt):
 	if hud==null:return
 	if not s._paused:clock+=dt
-	fire.energy=0.34+0.035*sin(clock*2.4)+0.014*sin(clock*5)
+	fire.energy=0.22+0.021*sin(clock*2.4)+0.014*sin(clock*5)
 	lamp_node.rotation=0.013*sin(clock*1.3)
 	lamp_node.visible=w.is_solid(h+Vector2i(-4,-4))
 	fire.enabled=lamp_node.visible
 	mushroom.visible=not s.first_home and w.has_floor(h+Vector2i(7,6))
-	root_sprite.visible=w.is_solid(h+Vector2i(-1,4))
+	var anchor=h+Vector2i(-1,4)
+	var root=s.worldgen_result.feature_registry.get_feature(w.get_feature_id(anchor))
+	root_sprite.visible=w.is_solid(anchor) and root!=null and root.get_meta("hanging",false) and w.is_traversable(anchor+Vector2i.DOWN)
+	root_sprite.modulate=Color("a08770") if root_sprite.visible and root.metadata.food_reserve_units<=0 else Color.WHITE
 	motes.queue_redraw()
 	hud.get_node("TutorialPanel").visible=false
 	hud.get_node("GameplayHud").visible=expanded
@@ -197,6 +217,9 @@ func sheet(name,columns=2):
 					a = a.min(Vector2i(x,y))
 					b = b.max(Vector2i(x,y))
 		var tex = part.get_region(Rect2i(a,b-a+Vector2i.ONE))
+		# Sample the illustrations on one soft pixel grid at normal play zoom.
+		var factor=minf(1.0,96.0/maxi(tex.get_width(),tex.get_height()))
+		tex.resize(maxi(1,roundi(tex.get_width()*factor)),maxi(1,roundi(tex.get_height()*factor)),Image.INTERPOLATE_LANCZOS)
 		tex.generate_mipmaps()
 		sprites[name+str(i)] = ImageTexture.create_from_image(tex)
 
@@ -233,12 +256,39 @@ func lamp():
 	var arm=Node2D.new()
 	arm.position.y=32
 	n.add_child(arm)
-	for row in [[ -13,-18,39,3,"58321e"],[-13,-18,39,1,"aa6b3b"],[-12,-17,36,1,"86512b"],[-2,-18,1,4,"e8b674"],[19,-18,1,8,"d39550"],[18,-18,3,2,"e8b674"],[17,-10,5,5,"9c541e"],[18,-11,3,2,"dd912e"],[16,-7,7,2,"e59737"],[18,-10,1,4,"ffe592"],[19,-5,1,1,"ffea9a"],[-1,-32,2,28,"483123"],[0,-32,0.6,28,"b48153"],[-4,-5,8,10,"663620"],[-5,-3,10,6,"ad6228"],[-4,-3,8,6,"ffa739"],[-3,-3,6,7,"ffda69"],[-2,-2,4,5,"fff7b6"],[-6,-6,12,2,"75432a"],[-5,-7,10,2,"ac7146"],[-3,-8,6,1,"dfa768"],[-3,-6,1,1,"713e25"],[0,-7,1,1,"713e25"],[2,-6,1,1,"713e25"],[-4,4,8,1,"a65326"],[-2,5,4,1,"744128"]]:
-		var p = Polygon2D.new()
-		var r = Rect2(row[0],row[1],row[2],row[3])
-		p.polygon = PackedVector2Array([r.position,Vector2(r.end.x,r.position.y),r.end,Vector2(r.position.x,r.end.y)])
-		p.color = Color(row[4])
-		arm.add_child(p)
+	arm.draw.connect(func():
+		# Crooked wooden bracket, bindings, brass bell and acorn lantern.
+		for x in range(-13,26):
+			var y=-17+floor(sin(x*.2)*.78)
+			arm.draw_rect(Rect2(x,y,1,3.5),Color("462112"))
+			arm.draw_rect(Rect2(x,y+.45,1,1.8),Color("915328"))
+			arm.draw_rect(Rect2(x,y+.45,1,.5),Color("cb8142"))
+		for x in [-11,0,20]:
+			for dx in [-1,0,1]:
+				arm.draw_line(Vector2(x+dx,-18),Vector2(x+dx-.5,-14),Color("c48b45" if dx else "885226"),.8)
+		arm.draw_line(Vector2(-9,-32),Vector2(-10,-15),Color("512914"),1.7)
+		arm.draw_line(Vector2(-9,-32),Vector2(-10,-15),Color("a16836"),.6)
+		for x in [0,20]:
+			arm.draw_line(Vector2(x,-15),Vector2(x,-7),Color("49250f"),1.1)
+			arm.draw_line(Vector2(x,-15),Vector2(x,-7),Color("c89756"),.42)
+		arm.draw_circle(Vector2(20,-5),1.05,Color("ffc35b"))
+		for j in 6:
+			var r=1.5+floor(j*j*.08)
+			arm.draw_rect(Rect2(20-r,-11+j,2*r,1),Color("b27329" if j!=4 else "f3b640"))
+			arm.draw_rect(Rect2(20-r+.4,-11+j,.72,1),Color("ffdf76"))
+		for i in 16:
+			var wide=[1,2,4,5,6,6,5,5,5,5,5,4,4,3,2,1][i]
+			var y=i-9
+			arm.draw_rect(Rect2(-wide,y,2*wide,1),Color("4a2111"))
+			if i<6:
+				arm.draw_rect(Rect2(-wide+.5,y,2*wide-1,1),Color("8d481c"))
+				for x in range(1-wide,wide,2):
+					arm.draw_rect(Rect2(x+i%2-.4,y,.85,.75),Color("e79536" if i<5 else "713a16"))
+			elif wide>=2:
+				arm.draw_rect(Rect2(-wide+.7,y,2*wide-1.4,1),Color("f59823"))
+				arm.draw_rect(Rect2(-wide+1.5,y,2*wide-3,1),Color("ffd455"))
+		arm.draw_circle(Vector2(0,.5),2.45,Color("fff5ae"))
+	)
 	var glow = Sprite2D.new()
 	var g = GradientTexture2D.new()
 	g.width = 256
@@ -248,9 +298,9 @@ func lamp():
 	g.fill_to = Vector2(1,.5)
 	g.gradient = Gradient.new()
 	g.gradient.offsets = PackedFloat32Array([0,.28,1])
-	g.gradient.colors = PackedColorArray([Color("ff992b78"), Color("ff86234c"),Color("ff842000")])
+	g.gradient.colors = PackedColorArray([Color("ff992b48"), Color("ff86234c"),Color("ff842000")])
 	glow.texture = g
-	glow.scale = Vector2.ONE*.4
+	glow.scale = Vector2.ONE*.31
 	glow.material = CanvasItemMaterial.new()
 	glow.material.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
 	arm.add_child(glow)

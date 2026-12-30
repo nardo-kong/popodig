@@ -65,6 +65,10 @@ func _draw() -> void:
 	var state_name := String(mouse_agent.get_state_name())
 	var working := state_name in ["DIGGING", "HARVESTING"]
 	var resting := state_name == "RESTING"
+	if not resting:
+		draw_set_transform(Vector2(0,7.75),0,Vector2(1,.21))
+		draw_circle(Vector2.ZERO,5.8,Color("1b0b097a"))
+		draw_set_transform(Vector2.ZERO)
 	var fleeing := state_name == "FLEEING"
 	var moving := state_name == "MOVING" or state_name == "HAULING"
 	var eating := state_name == "EATING"

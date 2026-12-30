@@ -386,7 +386,7 @@ func _ready() -> void:
 	zone_overlay_view.configure(colony_simulation.get_zone_system(), _logical_cell_size)
 	var zone_system = colony_simulation.get_zone_system()
 	zone_system.setup_state_changed.connect(_on_zone_setup_state_changed)
-	colony_items_view.configure(colony_simulation.get_item_system(), _logical_cell_size)
+	colony_items_view.configure(colony_simulation.get_item_system(), _logical_cell_size, colony_simulation.get_zone_system())
 	colony_debug_overlay.configure(colony_simulation, _logical_cell_size)
 	worldgen_debug_overlay.configure(world_grid, worldgen_result.feature_registry, _logical_cell_size, signal_system, water_system, colony_simulation.get_stability_system())
 	dig_cursor_view.configure(_logical_cell_size)
@@ -3034,13 +3034,23 @@ func _tool_tip(cell: Vector2i) -> Dictionary:
 	var info: Dictionary = _hover_info.inspect(cell, Localization.current())
 	if info.is_empty() or info.kind == "unknown":
 		return info
+	var spot=colony_simulation.get_zone_system().get_zone_at(cell)
+	if spot!=null and spot.is_unit and spot.zone_type==Zone.Type.FOOD_FORAGE:
+		if info.kind=="zone":return info
+		if info.kind=="resource":
+			var tip=_hover_info.forage_tip(spot.identity_anchor,zh)
+			tip.title+=(" · 已採收 " if zh else " · Harvested ") + info.title if info.icon=="FOOD" else " · "+info.title
+			return tip
 	if household!=null:
 		var crop=household.crop_at(cell)
 		if crop!=null:
 			var kind=crop.metadata.get("crop","塊根")
 			var remaining=int(crop.metadata.food_reserve_units)
 			var timing={"潮菇":"鄰水時每 32 秒長一份","活根":"每 55 秒長一份","塊根":"採完即止"}
-			return {"kind":"root","title":kind+" · 餘 %d 份"%remaining,"body":timing[kind],"action":"按 4 選這裏建覓食區，保留根部。" if remaining>0 else "已採完。按 B 尋找其他食源。"}
+			var advice="按 4 點選食源設覓食區。"
+			if remaining<=0:advice="保留採集位，等待再生。" if kind!="塊根" else "按 B 尋找其他食源。"
+			elif cell==crop.anchor and _current_tool==Tool.DIG:advice="挖掉這格會失去食源！按 4 設覓食區。"
+			return {"kind":"root","title":kind+" · 餘 %d 份"%remaining,"body":timing[kind],"action":advice}
 		for m in colony_simulation.get_mice():
 			if m.current_cell==cell and household.life.data.residents.has(m.mouse_id):
 				var r=household.life.data.residents[m.mouse_id]

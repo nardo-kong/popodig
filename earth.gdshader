@@ -1,6 +1,7 @@
 shader_type canvas_item;
 varying vec2 point;
-void vertex(){point=(MODEL_MATRIX*vec4(VERTEX,0.,1.)).xy;}
+varying float layer;
+void vertex(){layer=COLOR.a;point=(MODEL_MATRIX*vec4(VERTEX,0.,1.)).xy;}
 float grain(vec2 p){
 	vec3 a=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));
 	a+=dot(a,a.yzx+33.33);
@@ -11,15 +12,15 @@ void fragment(){
 	float fine=grain(p);
 	float coarse=grain(floor(p/3.));
 	float patch=grain(floor((p+vec2(3.*sin(p.y*.13),sin(p.x*.12)*2.))/9.));
-	vec3 dye=COLOR.rgb;
-	if(COLOR.a>.98 && COLOR.r>COLOR.b && COLOR.r<.82){
-		float warm=step(.999,COLOR.a);
-		vec3 base=mix(vec3(.20,.105,.074),vec3(.428,.241,.138),warm);
-		float n=(fine-.5)*.26+(coarse-.5)*.22+(patch-.5)*.18;
-		dye=mix(base*(1.+n),COLOR.rgb,.13);
-	}
-	if(COLOR.a>.94 && COLOR.a<.975){
-		float lum=dot(COLOR.rgb,vec3(.30,.59,.11));
+	// Use the vertex tag, independent of transparent pixels in the atlas.
+	float warm=step(.999,layer);
+	vec3 base=mix(vec3(.196,.104,.077),vec3(.415,.231,.139),warm);
+	float fleck=grain(floor((p+vec2(8.,0.))/2.));
+	float n=(fine-.5)*.17+(coarse-.5)*.20+(patch-.5)*.25;
+	n+=warm*(step(.94,fleck)*.24-step(fleck,.07)*.22);
+	vec3 dye=base*(1.+n);
+	if(layer<.98){
+		float lum=.35;
 		vec2 q=p/16.; q.x+=.34*q.y;
 		float a=3.; float b=3.; float face=0.;
 		for(int j=-1;j<=1;j++){for(int i=-1;i<=1;i++){
@@ -29,9 +30,9 @@ void fragment(){
 			if(dist<a){b=a;a=dist;face=grain(k+9.);}else{b=min(b,dist);}
 		}}
 		float edge=b-a;
-		dye=vec3(.43,.51,.61)*(.48+.8*lum+.25*face+.13*fine);
-		if(edge<.07)dye*=.44;else if(edge<.14)dye+=vec3(.15,.16,.17);
+		dye=vec3(.39,.435,.49)*(.48+.8*lum+.25*face+.13*fine);
+		if(edge<.07)dye*=.62;else if(edge<.14)dye+=vec3(.085,.082,.08);
 		COLOR.a=1.;
 	}
-	COLOR.rgb=dye;
+	COLOR=vec4(dye,1.);
 }

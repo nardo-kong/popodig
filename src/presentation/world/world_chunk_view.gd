@@ -286,7 +286,7 @@ func _draw_root_information(cell_coord: Vector2i, rect: Rect2) -> void:
 		return
 	var feature = _feature_at(cell_coord)
 	if feature != null and feature.type_id == "root_cluster":
-		if feature.hidden:
+		if feature.hidden or not world_grid.is_solid(cell_coord) or feature.metadata.has("crop") or feature.get_meta("hanging",false):
 			# Hidden feature cells deliberately share their stratum color and draw no
 			# cell-perfect mark. Clues live in the surrounding field instead.
 			return
@@ -564,7 +564,10 @@ func _organic():
 	for y in world_chunk.size.y:
 		for x in world_chunk.size.x:
 			var c=world_chunk.origin+Vector2i(x,y)
-			if not world_grid.is_excavated(c):continue
+			if not world_grid.is_excavated(c):
+				if get_display_material(c) in [4,5]:
+					_rock_border(c,Vector2(x,y)*cell_size)
+				continue
 			var origin=Vector2(x*16+8,y*16+8)
 			for d in [Vector2i.DOWN,Vector2i.UP,Vector2i.LEFT,Vector2i.RIGHT]:
 				if not world_grid.is_solid(c+d):continue
@@ -574,22 +577,65 @@ func _organic():
 				var floor_edge=d==Vector2i.DOWN
 				var key=absi(c.x*119+c.y*941+d.x*17+d.y*739)
 				var p=origin+normal*8
+				# Continuous contour across tile boundaries, with a recessed inner shelf.
+				var tangent=int(p.x if d.y else p.y)
+				var colors=["514549","68636a","959598","c6bab0"] if stone_edge else (["50291c","894727","b96b37","efb864"] if floor_edge else ["41231a","62341f","854728","aa6032"])
 				for j in 16:
-					var v=key+j*321
+					var t=tangent+j
+					var v=absi(hash(Vector2i(t,key)))
 					var at=p+side*(j-7.5)
-					var depth=0.42+sin(float(j+key)*.5)*.24+float((v*13)%7)*.06 if floor_edge else 1.1+sin(float(j+key)*.45)*.65+float(v%5)*.24
-					draw_line(at-normal*(depth+1),at+normal*4,Color("190e0b76"),1.05)
-					draw_line(at-normal*depth,at+normal*2,Color("484f60") if stone_edge else (Color("8f502f") if floor_edge else Color("532d1c")),1.05)
-					draw_line(at-normal*depth,at-normal*(depth-.65),Color("b5c4ce") if stone_edge else (Color("d79454") if floor_edge else Color("754129")),1.02)
-					if not stone_edge and v%3==0:draw_rect(Rect2(at+normal*(1+v%4),Vector2(1.3,.75)),Color("bf794873"))
-				if floor_edge and key%3==0 and not world_grid.get_water_units(c):
+					var wave=sin(t*.29)+sin(t*.133)
+					var depth=.45+wave*.17 if floor_edge else 1.45+wave*.58+(v%4)*.22
+					var lip=at-normal*depth
+					var shade=2.6+wave*.65+(v%3)*.32
+					if not floor_edge:
+						draw_line(lip-normal*shade*2,lip,Color("763c202e"),1.04)
+						draw_line(lip-normal*shade,lip,Color("1b0c0980"),1.04)
+					draw_line(lip-normal*.55,at+normal*(3+wave*.8),Color(colors[0],.62),1.04)
+					draw_line(lip,at+normal*(1.1+(v%5)*.34),Color(colors[1],.81),1.04)
+					draw_line(lip,lip+normal*(.6+v%3*.26),Color(colors[2],.85),1.04)
+					if v%4!=0:draw_line(lip,lip+normal*.48,Color(colors[3],.68),1.04)
+					if v%3==0:draw_rect(Rect2(at+normal*(1+v%5),Vector2(.95,.66)),Color(colors[2],.56))
+				if floor_edge and not world_grid.get_water_units(c):
 					var a=p+Vector2(key%9-4,-.7)
-					for i in [-1,0,1]:
-						var tip=a+Vector2(i*1.65,-2.5+abs(i)*.85)
-						draw_line(a,tip,Color("84803a"),.7)
-						draw_rect(Rect2(tip-Vector2(.65,.4),Vector2(1.6,.9)),Color("b1a64c"))
-				if d==Vector2i.UP and key%3==1:
-					for i in 3:
+					if key%5==0:
+						for i in [-1,0,1]:
+							var tip=a+Vector2(i*1.85,-3.2+abs(i)*1.25)
+							draw_line(a,tip,Color("635323"),.68)
+							draw_rect(Rect2(tip-Vector2(.8,.45),Vector2(1.75,1.1)),Color("818036"))
+							draw_rect(Rect2(tip-Vector2(.7,.75),Vector2(1.1,.5)),Color("b2a349"))
+					elif key%3==1:
+						for i in 2:
+							var b=a+Vector2(2.5*i,-.42+i*.4)
+							draw_rect(Rect2(b-Vector2(1,0),Vector2(2.4-i*.6,1.2)),Color("72462e"))
+							draw_rect(Rect2(b-Vector2(.55,.3),Vector2(1.4,.5)),Color("b68658"))
+				if d==Vector2i.UP and key%5==1:
+					for i in 2:
 						var a=p+Vector2(2*i-2,1)
-						draw_line(a,a+Vector2(-1,3+i),Color("66452a"),.58)
-						draw_line(a+Vector2(-1,3+i),a+Vector2(.6,5+i),Color("827038"),.7)
+						draw_line(a,a+Vector2(-1,2+i),Color("66452a"),.58)
+						draw_line(a+Vector2(-1,2+i),a+Vector2(.6,4+i),Color("827038"),.7)
+			# Soften interior right angles without changing the playable grid.
+			for sx in [-1,1]:
+				for sy in [-1,1]:
+					if not world_grid.is_solid(c+Vector2i(sx,0)) or not world_grid.is_solid(c+Vector2i(0,sy)):continue
+					var corner=origin+Vector2(sx,sy)*8
+					for j in 7:
+						var pos=corner-Vector2(sx*(j+.5),0)
+						draw_line(pos,pos-Vector2(0,sy*(7-j)),Color("1e0f0b52"),1.05)
+						if j<4:draw_line(pos,pos-Vector2(0,sy*(4-j)),Color("64341ee0"),1.05)
+
+
+func _rock_border(cell: Vector2i, origin: Vector2) -> void:
+	for direction in [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN]:
+		var adjacent: Vector2i = cell + direction
+		if not world_grid.is_solid(adjacent) or get_display_material(adjacent) in [4,5]:continue
+		var n := Vector2(direction)
+		var t := Vector2(n.y,n.x)
+		var edge := origin + Vector2.ONE*8 + n*8
+		for i in 16:
+			var key := absi(hash(cell+Vector2i(i,0)))
+			var pt := edge + t*(i-7.5)
+			var depth := 0.45 + pow(absf(i-7.5)/7.5,3)*2.5 + (key%4)*.32
+			draw_line(pt+n*.6,pt-n*(depth+.56),Color("312226bc"),1.05)
+			draw_line(pt+n*.6,pt-n*depth,Color("744327"),1.05)
+			if key%3==0:draw_rect(Rect2(pt-n*depth,Vector2(.7,.65)),Color("ac7144"))

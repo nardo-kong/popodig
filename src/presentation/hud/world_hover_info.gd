@@ -54,7 +54,7 @@ func inspect(cell: Vector2i, locale: String = "zh") -> Dictionary:
 			result["action"] = str(words[0 if zh else 1])
 		return result
 	var feature = _registry.get_feature(_world.get_feature_id(cell))
-	if feature != null and feature.type_id == "root_cluster" and not feature.hidden:
+	if feature != null and feature.type_id == "root_cluster" and not feature.hidden and _world.is_solid(cell):
 		var reserve := int(feature.metadata.get("food_reserve_units", 0))
 		var edible: bool = bool(feature.metadata.get("food_opportunity", reserve > 0))
 		if not edible:
@@ -86,9 +86,8 @@ func inspect(cell: Vector2i, locale: String = "zh") -> Dictionary:
 			var words: Array = names.get(zone.zone_type, ["已劃定區域", "Designated zone"])
 			var body := "鼠鼠會自動佈置和使用這片區域。" if zh else "Mice set up and use this zone automatically."
 			if zone.zone_type == Zone.Type.FOOD_FORAGE:
-				body = "每隻鼠鼠採集 8 秒獲得 1 份食物，另需搬運時間。" if zh else "Each mouse gathers 1 food in 8 seconds, plus hauling time."
-				if zone.is_unit and _roots != null and _roots.harvest_root_at(zone.identity_anchor) < 0:
-					body = "此處已無法採集。請檢查根系儲量、承托和積水。" if zh else "Unavailable. Check the roots, floor and water."
+				if zone.is_unit and _roots != null:
+					return forage_tip(zone.identity_anchor, zh)
 			return _entry("zone", str(words[0 if zh else 1]), body, "可用右鍵清除區域，重新安排位置。" if zh else "Use right-click to erase the zone and change the layout.")
 		return _entry("space", "已挖開的空間" if zh else "Open space", "這裡可以規劃生活與工作區。" if zh else "Plan living and working areas here.", "2 睡眠 · 3 倉儲 · 4 覓食 · 7 工坊" if zh else "2 Sleep · 3 Store · 4 Forage · 7 Workshop")
 	var mat: int = _world.get_material(cell)
@@ -102,3 +101,37 @@ func inspect(cell: Vector2i, locale: String = "zh") -> Dictionary:
 
 func _entry(kind: String, title: String, body: String, action: String, icon: String = "") -> Dictionary:
 	return {"kind": kind, "title": title, "body": body, "action": action, "icon": icon}
+
+
+func forage_tip(foot: Vector2i, zh: bool) -> Dictionary:
+	var title := "覓食區" if zh else "Forage zone"
+	if not _world.has_floor(foot):
+		return _entry("zone",title,"腳下沒有承托。" if zh else "The floor is missing.","按 9 在腳下搭平台。" if zh else "Build a platform here (9).")
+	for space in [foot, foot + Vector2i.UP]:
+		if not _world.is_traversable(space):
+			return _entry("zone",title,"採集位被堵住了。" if zh else "Blocked work space.","清出兩格高的空間。" if zh else "Clear two cells of headroom.")
+		if _world.get_water_units(space)>0:
+			return _entry("zone",title,"採集位有積水。" if zh else "Flooded work space.","排走積水，保留旁邊的食源。" if zh else "Drain the work space and keep the crop intact.")
+	var id: int = _roots.harvest_root_at(foot)
+	if id>=0:
+		var f = _registry.get_feature(id)
+		var seconds := float(f.metadata.get("forage_interval_seconds",8))
+		return _entry("zone",title,("餘 %d 份 · 每份採集需 %s 秒。" if zh else "%d left · %s seconds per harvest.") % [f.metadata.food_reserve_units, String.num(seconds, 2).trim_suffix(".0")],"保留食源，鼠鼠會自動採集和搬運。" if zh else "Keep the source intact for automatic harvesting.")
+	var removed := Vector2i(-1,-1)
+	for space in [foot, foot + Vector2i.UP]:
+		for face in _world.get_cardinal_neighbors(space):
+			var f = _registry.get_feature(_world.get_feature_id(face))
+			if f == null or f.hidden or f.type_id!="root_cluster" or not f.metadata.get("food_opportunity",false):continue
+			if not _world.is_solid(face):
+				removed=face
+				continue
+			if f.metadata.get("crop","")=="活根":
+				return _entry("zone",title,"活根暫時採完了。" if zh else "The root is resting.","保留採集位，每 55 秒再生一份。" if zh else "Keep this spot. Regrows every 55 seconds.")
+			if f.metadata.get("crop","")=="潮菇":
+				return _entry("zone",title,"潮菇暫時採完了。" if zh else "No mushrooms left.","菇床旁要有水，每 32 秒再生一份。" if zh else "Needs adjacent water to regrow every 32 seconds.")
+			return _entry("zone",title,"這片塊根已採完，不會再生。" if zh else "These roots are exhausted.","按 4 在其他食源旁設新採集位。" if zh else "Place a new spot beside fresh roots (4).")
+	if removed.x>=0:
+		var side := ("左邊" if zh else "left") if removed.x<foot.x else ("右邊" if zh else "right") if removed.x>foot.x else ("上方" if zh else "above") if removed.y<foot.y else ("下方" if zh else "below")
+		return _entry("zone",title,("採集位%s的食源已被挖空。" if zh else "The food source (%s) was dug out.") % side,"按 4，右鍵清除舊區，再選其他食源。" if zh else "Press 4, right-click to clear, then choose fresh roots.")
+	var reason := "兩格採集位都沒有緊貼食源。" if zh else "No food source touches this spot."
+	return _entry("zone",title,reason,"按 4 右鍵清除舊區，再點其他食源。" if zh else "Press 4, right-click to clear, then select fresh roots.")

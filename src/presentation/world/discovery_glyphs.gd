@@ -1,25 +1,29 @@
 class_name DiscoveryGlyphs
 extends RefCounted
 
-# The guide and the actual wall use the very same marks.
+# Paint the same small clusters in the earth, the guide and the tooltip.
+const MARKS = {
+	"food":["......oo.",".....ohl.","oo..ohml.","ohholml..",".ommlo...","...ol....","...ol....","..omlo...","........."],
+	"material":[".....o...","..o..h...","..h.ml..o",".lm.m..ml",".m..ho.h.",".ho.l.ml.","..l.l.m..","..m...o..","........."],
+	"stone":[".........","...ooo...","..ohhmo..",".ohmmml..",".ommmlo..","..oll.oho","......olm",".oh......","........."],
+	"ore":[".........",".....oo..","....ohmo.","..o.omlo.",".oho.oo..",".omlo..h.","..oo..om.",".........","........."],
+	"collectible":["....l....","....m..h.","....h....","...mhm...",".lmhhhl..","...mhm...","..l.h....",".h..m....","....l...."]
+}
+const PALETTES = {
+	"food":["5c421d","817735","a6ab42","e2da74"],
+	"material":["66351c","ac6735","d99852","ffe096"],
+	"stone":["483431","756560","ab9e8b","e6d5ba"],
+	"ore":["602f23","ab562d","e48040","ffc36d"],
+	"collectible":["81421e","d08737","f8c455","fff6bb"]
+}
+
 static func draw_mark(canvas: CanvasItem, kind: String, center: Vector2, scale_value: float = 1.0, alpha: float = 1.0) -> void:
-	var colors := {"food": "b7d29b", "material": "e8c98a", "stone": "c4b3a5", "ore": "d59a6b", "collectible": "f4d88c"}
-	var tint := Color(str(colors.get(kind, "e8c98a")), alpha)
-	if kind == "collectible":
-		canvas.draw_line(center + Vector2(0, -4) * scale_value, center + Vector2(0, 4) * scale_value, tint, 1.5 * scale_value)
-		canvas.draw_line(center + Vector2(-4, 0) * scale_value, center + Vector2(4, 0) * scale_value, tint, 1.5 * scale_value)
-		canvas.draw_circle(center, 1.5 * scale_value, tint)
-	elif kind == "food":
-		canvas.draw_line(center + Vector2(0, 3) * scale_value, center + Vector2(0, -1) * scale_value, tint, 1.5 * scale_value)
-		canvas.draw_circle(center + Vector2(-2, -2) * scale_value, 2.0 * scale_value, tint)
-		canvas.draw_circle(center + Vector2(2, -3) * scale_value, 2.0 * scale_value, tint)
-	elif kind == "material":
-		for x: int in [-3, 0, 3]:
-			canvas.draw_line(center + Vector2(x, 3) * scale_value, center + Vector2(x + 1, -3) * scale_value, tint, 1.2 * scale_value)
-	elif kind == "ore":
-		var points := PackedVector2Array()
-		for point: Vector2 in [Vector2(0, -4), Vector2(4, 0), Vector2(0, 4), Vector2(-4, 0), Vector2(0, -4)]:
-			points.append(center + point * scale_value)
-		canvas.draw_polyline(points, tint, 1.5 * scale_value)
-	else:
-		canvas.draw_arc(center, 3.5 * scale_value, 0.0, TAU, 6, tint, 1.5 * scale_value)
+	var pixels: Array = MARKS.get(kind,MARKS.stone)
+	var ramp: Array = PALETTES.get(kind,PALETTES.stone)
+	var size := .91 * scale_value
+	for y in pixels.size():
+		for x in pixels[y].length():
+			var tone := "olmh".find(pixels[y][x])
+			if tone < 0: continue
+			var corner := center + Vector2(x-4.5,y-4.5)*size
+			canvas.draw_rect(Rect2(corner,Vector2.ONE*size),Color(ramp[tone],alpha))

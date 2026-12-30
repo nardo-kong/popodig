@@ -11,6 +11,23 @@ var _collection_count := 0
 var cell_size := 16
 var bed_art := {}
 var artwork={}
+var roots
+var _empty_spots := {}
+var _status_timer := 0.0
+
+func _process(delta: float) -> void:
+	if roots==null or zone_system==null:return
+	_status_timer-=delta
+	if _status_timer>0:return
+	_status_timer=.35
+	var empty := {}
+	for zone in zone_system.get_zones_by_type(ZoneScript.Type.FOOD_FORAGE,true):
+		if zone.is_unit and roots.harvest_root_at(zone.identity_anchor)<0:
+			empty[zone.zone_id]=true
+	if empty!=_empty_spots:
+		_empty_spots=empty
+		queue_redraw()
+
 var editing := false
 var selected_zone_type := ZoneScript.Type.SLEEPING
 
@@ -57,7 +74,7 @@ func _draw() -> void:
 	for zone: Zone in zone_system.get_zones():
 		var color := _zone_color(zone.zone_type)
 		var is_selected := editing and zone.zone_type == selected_zone_type
-		var fill_alpha := 0.28 if is_selected else 0.09
+		var fill_alpha := 0.28 if is_selected else 0.0
 		if not zone.valid:
 			color = Color("db665e")
 			fill_alpha = 0.34 if editing else 0.17
@@ -78,10 +95,22 @@ func _draw() -> void:
 func _draw_dressing(zone: Zone) -> void:
 	if zone.is_unit and not artwork.is_empty():
 		var tex=artwork[bed_art.get(zone.zone_id,"home0") if zone.zone_type==0 else "home"+str(zone.zone_type)]
-		var width=[28.0,21.0,14.0,31.0][zone.zone_type]
+		var width=[25.0,20.0,10.5,29.0][zone.zone_type]
 		var size=tex.get_size()*width/tex.get_width()
 		var point=Vector2(zone.identity_anchor*16)+Vector2(16 if zone.zone_type==3 else 8,16)
-		draw_texture_rect(tex,Rect2(point-Vector2(width/2,size.y),size),false)
+		if zone.zone_type==2:point.x+=1.6
+		draw_set_transform(point,0,Vector2(1,.15))
+		draw_circle(Vector2.ZERO,width*.52,Color("1a0b0880"))
+		draw_circle(Vector2.ZERO,width*.39,Color("170b07ac"))
+		draw_set_transform(Vector2.ZERO)
+		var box=Rect2(point-Vector2(width/2,size.y+.3),size)
+		draw_texture_rect(tex,Rect2(box.position+Vector2(.65,-.6),size),false,Color("220e0866"))
+		if _empty_spots.has(zone.zone_id):
+			draw_texture_rect(tex,box,false,Color("967b68"))
+			for dx in [-1.2, .5]:
+				draw_rect(Rect2(point+Vector2(dx,-14),Vector2(1,3)),Color("ffc275"))
+		else:
+			draw_texture_rect(tex,box,false,Color("eddac3"))
 		return
 	var color := _zone_color(zone.zone_type)
 	for anchor: Vector2i in zone.dressing_anchors:

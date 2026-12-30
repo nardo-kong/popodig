@@ -271,7 +271,9 @@ func _draw():
 		var kind=f.metadata.get("crop","")
 		if f.hidden or kind=="" or not life.world.is_solid(f.anchor):continue
 		var pt=Vector2(f.anchor)*16+Vector2(8,0)
-		if kind=="潮菇":draw_prop("world1",pt,14 if f.metadata.food_reserve_units>0 else 7)
+		if kind=="潮菇":
+			var occupied=life.sim.get_zone_system().get_zone_at(f.anchor+Vector2i.UP)!=null
+			draw_prop("world1",pt+Vector2(-4.6 if occupied else 0,0),8 if occupied else 14 if f.metadata.food_reserve_units>0 else 7)
 		else:draw_prop("world0",pt+Vector2(0,16),13)
 	if d.garden>=0:
 		var z=life.sim.get_zone_system().get_zone(int(d.garden))
@@ -286,7 +288,13 @@ func _draw():
 			var bed=life.beds[placed%life.beds.size()]
 			var slot=int(placed/life.beds.size())
 			if slot<3:
-				draw_prop(key,Vector2(bed.identity_anchor)*16+Vector2(-3+slot*10,15),7)
+				var stand=Vector2(bed.identity_anchor)*16+Vector2(0,-8)
+				for dx in [1,14]:
+					draw_line(stand+Vector2(dx,1),stand+Vector2(dx,3.5),Color("653a22"),1.4)
+					draw_circle(stand+Vector2(dx,.9),.4,Color("e9b367"))
+				draw_rect(Rect2(stand+Vector2(-1,0),Vector2(18,1.6)),Color("542d19"))
+				draw_rect(Rect2(stand+Vector2(-1,0),Vector2(18,.6)),Color("b8793f"))
+				draw_prop(key,stand+Vector2(2+slot*6,0),5.6)
 			placed+=1
 		elif not item.placed:
 			var carrier=life.sim.get_mouse(item.carrier)
